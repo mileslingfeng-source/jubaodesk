@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Backend Syntax & Telemetry Unit Tests
+        run: |
+          node --check backend/db.mjs
+          node --check backend/anymail.mjs
+          node --check backend/telemetry-core.mjs
+          node --check backend/telemetry-db.mjs
+          node --check backend/server.mjs
+          node --experimental-sqlite --test backend/telemetry.test.mjs
+
+      - name: Build Official Website & Admin Portal
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Desktop Client Bundles
+        working-directory: app
+        run: |
+          npm ci
+          npm run build

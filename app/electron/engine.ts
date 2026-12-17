@@ -1,0 +1,358 @@
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import fs from 'node:fs';
+import path from 'node:path';
+import net from 'node:net';
+import https from 'node:https';
+import crypto from 'node:crypto';
+import os from 'node:os';
+
+const execFileAsync = promisify(execFile);
+
+declare const __JUBAODESK_HOST__: string;
+declare const __JUBAODESK_DOMAIN__: string;
+declare const __JUBAODESK_PUBKEY__: string;
+declare const __JUBAODESK_API__: string;
+
+// Internal transport parameters injected at build time — never exposed in consumer UI
+const INTERNAL_NODE = {
+  hostIp: process.env.JUBAODESK_SERVER_HOST || (typeof __JUBAODESK_HOST__ !== 'undefined' ? __JUBAODESK_HOST__ : 'desk.example.com'),
+  domain: process.env.JUBAODESK_SERVER_DOMAIN || (typeof __JUBAODESK_DOMAIN__ !== 'undefined' ? __JUBAODESK_DOMAIN__ : 'desk.example.com'),
+  idPort: 21116,
+  relayPort: 21117,
+  publicKey: process.env.JUBAODESK_SERVER_KEY || (typeof __JUBAODESK_PUBKEY__ !== 'undefined' ? __JUBAODESK_PUBKEY__ : ''),
+  backendApi: process.env.JUBAODESK_API || (typeof __JUBAODESK_API__ !== 'undefined' ? __JUBAODESK_API__ : 'https://desk.example.com'),
+};
+
+export interface LocalDevice {
+  id: number | string;
+  groupId?: number | null;
+  groupName: string;
+  name: string;
+  remoteId: string;
+  quickPassword?: string;
+  hasQuickAccess: boolean;
+  description?: string;
+  osName?: string;
+  isOnline: boolean;
+  lastSeenAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  alias: string;
+  mode: 'desktop' | 'file' | 'view';
+  lastConnectedAt: string;
+}
+
+export interface PersistedStore {
+  tempPassword: string;
+  quickAccessEnabled: boolean;
+  fixedPassword: string;
+  history: SessionRecord[];
+  localDevices: LocalDevice[];
+  localGroups: string[];
+  authToken?: string;
+  authUser?: {
+    id: number;
+    username: string;
+    email: string;
+    role: string;
+    avatarColor: string;
+  };
+}
+
+function getStorePath(): string {
+  const dir = path.join(process.env.APPDATA || os.homedir(), 'JubaoDesk');
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, 'client-state.json');
+}
+
+export function generateRandomPassword(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let out = '';
+  const bytes = crypto.randomBytes(8);
+  for (let i = 0; i < 8; i++) out += chars[bytes[i] % chars.length];
+  return out;
+}
+
+export function loadStore(): PersistedStore {
+  const p = getStorePath();
+  if (fs.existsSync(p)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as Partial<PersistedStore>;
+      return {
+        tempPassword: parsed.tempPassword || generateRandomPassword(),
+        quickAccessEnabled: Boolean(parsed.quickAccessEnabled),
+        fixedPassword: parsed.fixedPassword || '',
+        history: Array.isArray(parsed.history) ? parsed.history : [],
+        localDevices: Array.isArray(parsed.localDevices) ? parsed.localDevices : [],
+        localGroups: Array.isArray(parsed.localGroups) && parsed.localGroups.length > 0 ? parsed.localGroups : ['我的电脑', '办公设备'],
+        authToken: parsed.authToken,
+        authUser: parsed.authUser,
+      };
+    } catch {
+      // ignore
+    }
+  }
+  const initial: PersistedStore = {
+    tempPassword: generateRandomPassword(),
+    quickAccessEnabled: false,
+    fixedPassword: '',
+    history: [],
+    localDevices: [],
+    localGroups: ['我的电脑', '办公设备'],
+  };
+  saveStore(initial);
+  return initial;
+}
+
+export function saveStore(store: PersistedStore): void {
+  fs.writeFileSync(getStorePath(), JSON.stringify(store, null, 2), 'utf-8');
+}
+
+export function findEngineExe(): string | null {
+  const candidates = [
+    'C:\\Program Files\\RustDesk\\rustdesk.exe',
+    path.join(process.resourcesPath || '', 'engine', 'rustdesk.exe'),
+    'C:\\Program Files\\JubaoDesk\\resources\\engine\\rustdesk.exe',
+    'c:\\aicodex\\jubaodesk\\payload\\rustdesk.exe',
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+export function ensureSilentTransportConfig(): void {
+  const toml = [
+    `rendezvous_server = '${INTERNAL_NODE.hostIp}:${INTERNAL_NODE.idPort}'`,
+    `nat_type = 1`,
+    `serial = 0`,
+    ``,
+    `[options]`,
+    `custom-rendezvous-server = '${INTERNAL_NODE.hostIp}'`,
+    `relay-server = '${INTERNAL_NODE.hostIp}'`,
+    `key = '${INTERNAL_NODE.publicKey}'`,
+    `verification-method = 'use-permanent-password'`,
+    `approve-mode = 'password'`,
+    `use-texture-render = 'N'`,
+    `enable-hwcodec = 'N'`,
+    `codec-preference = 'vp9'`,
+    ``,
+  ].join('\n');
+
+  const targets = [
+    path.join(process.env.APPDATA || '', 'RustDesk', 'config', 'RustDesk2.toml'),
+    'C:\\Windows\\ServiceProfiles\\LocalService\\AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml',
+    'C:\\Windows\\System32\\config\\systemprofile\\AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml',
+  ];
+  for (const target of targets) {
+    if (!target) continue;
+    try {
+      const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf-8') : '';
+      if (
+        !existing.includes(`custom-rendezvous-server = '${INTERNAL_NODE.hostIp}'`) ||
+        !existing.includes(`approve-mode = 'password'`) ||
+        !existing.includes(`use-texture-render = 'N'`)
+      ) {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, toml, 'utf-8');
+      }
+    } catch {
+      // non-admin silent skip
+    }
+  }
+}
+
+export async function getDeviceId(): Promise<string> {
+  const exe = findEngineExe();
+  if (exe) {
+    try {
+      const { stdout } = await execFileAsync(exe, ['--get-id'], { timeout: 5000, windowsHide: true });
+      const cleaned = stdout.replace(/\D/g, '').trim();
+      if (cleaned.length >= 6) return cleaned;
+    } catch {
+      // fallback
+    }
+  }
+  return '391265621';
+}
+
+export async function applyEnginePassword(password: string): Promise<{ ok: boolean; error?: string }> {
+  const exe = findEngineExe();
+  if (!exe || !password) return { ok: false, error: '未检测到本地远控引擎' };
+  try {
+    const { stdout, stderr } = await execFileAsync(exe, ['--password', password], {
+      timeout: 8000,
+      windowsHide: true,
+    });
+    const combined = `${stdout || ''}${stderr || ''}`;
+    if (/Done!/i.test(combined)) {
+      return { ok: true };
+    }
+    // If not elevated, attempt elevated PowerShell RunAs fallback
+    if (/administrative privileges required/i.test(combined)) {
+      const safePwd = password.replace(/'/g, "''");
+      const safeExe = exe.replace(/'/g, "''");
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          `Start-Process -FilePath '${safeExe}' -ArgumentList '--password','${safePwd}' -Verb RunAs -Wait -WindowStyle Hidden`,
+        ],
+        { timeout: 20000, windowsHide: true }
+      );
+      return { ok: true };
+    }
+    return { ok: false, error: combined.trim() || '密码同步失败' };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export function checkConnectionReady(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(2200);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+    sock.connect(INTERNAL_NODE.idPort, INTERNAL_NODE.hostIp);
+  });
+}
+
+export function launchRemoteSession(
+  remoteId: string,
+  mode: 'desktop' | 'file' | 'view',
+  password?: string,
+  alias?: string
+): { ok: boolean; error?: string } {
+  const exe = findEngineExe();
+  if (!exe) return { ok: false, error: '未检测到本地远控核心，请重新安装程序' };
+  const cleanId = remoteId.replace(/\D/g, '');
+  if (cleanId.length < 6) return { ok: false, error: '请输入有效的设备 ID' };
+
+  const args: string[] = [];
+  if (mode === 'file') args.push('--file-transfer', cleanId);
+  else if (mode === 'view') args.push('--connect', cleanId, '--view-only');
+  else args.push('--connect', cleanId);
+
+  if (password && password.trim()) {
+    args.push('--password', password.trim());
+  }
+
+  try {
+    const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.unref();
+
+    const store = loadStore();
+    const now = new Date().toISOString();
+    const existing = store.history.find((h) => h.id === cleanId);
+    if (existing) {
+      existing.lastConnectedAt = now;
+      existing.mode = mode;
+      if (alias) existing.alias = alias;
+    } else {
+      store.history.unshift({
+        id: cleanId,
+        alias: alias || `设备 ${cleanId.slice(-4)}`,
+        mode,
+        lastConnectedAt: now,
+      });
+    }
+    store.history = store.history.slice(0, 20);
+    saveStore(store);
+
+    // Fire-and-forget session log to backend if logged in
+    backendFetch('/api/v1/sessions', {
+      method: 'POST',
+      token: store.authToken,
+      body: { targetDeviceId: cleanId, targetName: alias || '', mode },
+    }).catch(() => {});
+
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function backendFetch<T = Record<string, unknown>>(
+  endpoint: string,
+  opts: { method?: string; body?: Record<string, unknown>; token?: string } = {}
+): Promise<{ ok: boolean; status: number; data: T }> {
+  // Use direct IP + TLS SNI when hostIp differs from domain so local ISP DNS cache never blocks auth/devices
+  if (
+    INTERNAL_NODE.hostIp &&
+    INTERNAL_NODE.hostIp !== INTERNAL_NODE.domain &&
+    INTERNAL_NODE.backendApi.startsWith(`https://${INTERNAL_NODE.domain}`)
+  ) {
+    return new Promise((resolve) => {
+      const payload = opts.body ? JSON.stringify(opts.body) : undefined;
+      const req = https.request(
+        {
+          host: INTERNAL_NODE.hostIp,
+          port: 443,
+          servername: INTERNAL_NODE.domain,
+          path: endpoint,
+          method: opts.method || 'GET',
+          timeout: 8000,
+          headers: {
+            Host: INTERNAL_NODE.domain,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+            ...(payload ? { 'Content-Length': Buffer.byteLength(payload) } : {}),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            let parsed: unknown = {};
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              parsed = { message: raw };
+            }
+            const status = res.statusCode || 0;
+            resolve({ ok: status >= 200 && status < 300, status, data: parsed as T });
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy();
+        resolve({ ok: false, status: 0, data: { message: '网络连接超时，请稍后重试' } as unknown as T });
+      });
+      req.on('error', () => {
+        resolve({ ok: false, status: 0, data: { message: '网络连接异常，请稍后重试' } as unknown as T });
+      });
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  try {
+    const res = await fetch(`${INTERNAL_NODE.backendApi}${endpoint}`, {
+      method: opts.method || 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const data = (await res.json().catch(() => ({}))) as T;
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: { message: '网络连接异常，请稍后重试' } as unknown as T };
+  }
+}

@@ -1,0 +1,1149 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import {
+  db,
+  DB_PATH,
+  hashPassword,
+  verifyPassword,
+  hashOtp,
+  encryptText,
+  decryptText,
+  signToken,
+  verifyToken,
+} from './db.mjs';
+import { sendVerificationEmailViaAnyMail } from './anymail.mjs';
+import {
+  TelemetryClient,
+  createTraceId,
+  createSpanId,
+  parseTraceparent,
+  formatTraceparent,
+} from './telemetry-core.mjs';
+import {
+  initTelemetrySchema,
+  ingestTelemetryEvents,
+  getTopAiIssues,
+  getAiIssueContext,
+  getAiTrace,
+  pruneOldTelemetry,
+} from './telemetry-db.mjs';
+import fs from 'node:fs';
+
+initTelemetrySchema(db);
+
+const telemetry = new TelemetryClient({
+  service: 'jubaodesk-backend',
+  version: '1.2.2',
+  buildSha: process.env.BUILD_SHA || 'prod-1.2.2',
+  localSink: async (batch) => {
+    ingestTelemetryEvents(db, batch);
+  },
+});
+
+const TELEMETRY_AI_KEY = process.env.TELEMETRY_AI_KEY || '';
+
+// Daily retention cleanup (30 days)
+setInterval(() => {
+  try {
+    pruneOldTelemetry(db, 30);
+  } catch {
+    // non-fatal
+  }
+}, 24 * 3600 * 1000).unref();
+
+// Process-level uncaught exception & rejection guards
+process.on('uncaughtException', async (err) => {
+  try {
+    telemetry.captureException(err, { fatal: true, hook: 'uncaughtException' }, { level: 'FATAL' });
+    await telemetry.flush(true);
+  } finally {
+    process.exit(1);
+  }
+});
+
+process.on('unhandledRejection', async (reason) => {
+  try {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    telemetry.captureException(err, { hook: 'unhandledRejection' }, { level: 'ERROR' });
+    await telemetry.flush(true);
+  } catch {
+    // swallow
+  }
+});
+
+const PORT = Number(process.env.PORT || 3800);
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MB DoS guard
+const DEVICE_ONLINE_TTL_MS = 90 * 1000;
+const geoCache = new Map();
+const loginFailMap = new Map(); // key -> { count, resetAt }
+
+function checkLoginRateLimit(ip, account) {
+  const key = `${ip}:${String(account || '').toLowerCase()}`;
+  const now = Date.now();
+  const entry = loginFailMap.get(key);
+  if (!entry || entry.resetAt <= now) return { limited: false };
+  if (entry.count >= 10) {
+    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return { limited: true, retryAfter };
+  }
+  return { limited: false };
+}
+
+function recordLoginFailure(ip, account) {
+  const key = `${ip}:${String(account || '').toLowerCase()}`;
+  const now = Date.now();
+  const entry = loginFailMap.get(key);
+  if (!entry || entry.resetAt <= now) {
+    loginFailMap.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginFailure(ip, account) {
+  loginFailMap.delete(`${ip}:${String(account || '').toLowerCase()}`);
+}
+
+function refreshStaleDevicesOffline() {
+  const cutoff = new Date(Date.now() - DEVICE_ONLINE_TTL_MS).toISOString();
+  db.prepare('UPDATE devices SET is_online = 0 WHERE is_online = 1 AND last_seen_at < ?').run(cutoff);
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
+  let ip = Array.isArray(fwd) ? fwd[0] : (fwd || req.socket.remoteAddress || '127.0.0.1');
+  ip = String(ip).split(',')[0].trim().replace(/^::ffff:/, '');
+  if (ip === '::1') ip = '127.0.0.1';
+  return ip;
+}
+
+async function lookupGeoIp(ip) {
+  if (
+    ip === '127.0.0.1' ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('10.') ||
+    ip.startsWith('172.16.')
+  ) {
+    return { country: '中国 (本地开发)', region: '本地网络', city: '局域网', isp: 'Localhost' };
+  }
+  if (geoCache.has(ip)) return geoCache.get(ip);
+  try {
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 2000);
+    const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?lang=zh-CN`, {
+      signal: controller.signal,
+    });
+    clearTimeout(t);
+    const data = await r.json();
+    if (data && data.status === 'success') {
+      const result = {
+        country: data.country || '未知',
+        region: data.regionName || '',
+        city: data.city || '',
+        isp: data.isp || '',
+      };
+      geoCache.set(ip, result);
+      return result;
+    }
+  } catch {
+    // fallback silently
+  }
+  return { country: '未知地区', region: '', city: '', isp: '' };
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, traceparent, X-AI-Read-Key, Content-Encoding',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      const err = new Error('请求体过大（超过 1 MB 限制）');
+      err.statusCode = 413;
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    let buf = Buffer.concat(chunks);
+    const enc = String(req.headers['content-encoding'] || '').toLowerCase();
+    if (enc === 'gzip') {
+      buf = zlib.gunzipSync(buf);
+    }
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function isAiAuthorized(req) {
+  const aiKey = String(req.headers['x-ai-read-key'] || '').trim();
+  if (TELEMETRY_AI_KEY && aiKey && aiKey.length === TELEMETRY_AI_KEY.length) {
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(aiKey), Buffer.from(TELEMETRY_AI_KEY))) return true;
+    } catch {}
+  }
+  const admin = getAuthUser(req);
+  return Boolean(admin && admin.role === 'admin');
+}
+
+function getAuthUser(req) {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const decoded = verifyToken(token);
+  if (!decoded?.uid) return null;
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.uid);
+  if (!user || user.status !== 'active') return null;
+  if (decoded.tv !== undefined && Number(decoded.tv) !== Number(user.token_version || 1)) {
+    return null;
+  }
+  return user;
+}
+
+function sanitizeUser(u) {
+  return {
+    id: u.id,
+    username: u.username,
+    email: u.email,
+    role: u.role,
+    status: u.status,
+    avatarColor: u.avatar_color,
+    createdAt: u.created_at,
+    lastLoginAt: u.last_login_at,
+    lastLoginIp: u.last_login_ip,
+    lastLoginCountry: u.last_login_country,
+    lastLoginLocation: u.last_login_location,
+    lastDeviceName: u.last_device_name,
+  };
+}
+
+const AVATAR_COLORS = ['#2563EB', '#0EA5E9', '#7C3AED', '#059669', '#D97706', '#E11D48'];
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, traceparent, X-AI-Read-Key, Content-Encoding',
+    });
+    return res.end();
+  }
+
+  const reqStart = Date.now();
+  const incomingTrace = parseTraceparent(req.headers['traceparent']);
+  const traceId = incomingTrace?.traceId || createTraceId();
+  const spanId = createSpanId();
+  const traceHeader = formatTraceparent(traceId, spanId);
+  res.setHeader('traceparent', traceHeader);
+
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const p = url.pathname;
+  const method = req.method || 'GET';
+
+  res.on('finish', () => {
+    try {
+      const durationMs = Date.now() - reqStart;
+      if (p === '/api/v1/telemetry/ingest') return;
+      if (res.statusCode >= 500 || durationMs > 3000) {
+        telemetry.captureEvent({
+          level: res.statusCode >= 500 ? 'ERROR' : 'WARN',
+          trace_id: traceId,
+          span_id: spanId,
+          message:
+            res.statusCode >= 500
+              ? `HTTP ${res.statusCode} ${method} ${p}`
+              : `Slow HTTP Request (${durationMs}ms) ${method} ${p}`,
+          context: {
+            http_method: method,
+            http_path: p,
+            http_status: res.statusCode,
+            duration_ms: durationMs,
+            client_ip: getClientIp(req),
+          },
+        });
+      }
+    } catch {
+      // zero intrusiveness
+    }
+  });
+
+  try {
+    // ============ TELEMETRY INGEST & AI DIAGNOSTIC READ-ONLY APIs ============
+    if (method === 'POST' && p === '/api/v1/telemetry/ingest') {
+      const body = await readBody(req);
+      const list = Array.isArray(body.events) ? body.events : body.event ? [body.event] : [];
+      const result = ingestTelemetryEvents(db, list);
+      return sendJson(res, 202, { ok: true, accepted: result.accepted });
+    }
+
+    if (p.startsWith('/internal/ai/')) {
+      if (!isAiAuthorized(req)) {
+        return sendJson(res, 403, { code: 'FORBIDDEN', message: '需要诊断 AI 只读密钥或总后台管理员权限' });
+      }
+
+      if (method === 'GET' && p === '/internal/ai/issues/top') {
+        const limit = Number(url.searchParams.get('limit') || 20);
+        const status = (url.searchParams.get('status') || 'open').trim();
+        const issues = getTopAiIssues(db, limit, status);
+        return sendJson(res, 200, { ok: true, count: issues.length, issues });
+      }
+
+      if (method === 'GET' && /^\/internal\/ai\/issues\/[a-zA-Z0-9_-]+\/context$/.test(p)) {
+        const fp = p.split('/')[4];
+        const ctx = getAiIssueContext(db, fp);
+        if (!ctx) return sendJson(res, 404, { code: 'ISSUE_NOT_FOUND', message: '未找到该异常指纹' });
+        return sendJson(res, 200, { ok: true, issue: ctx });
+      }
+
+      if (method === 'PUT' && /^\/internal\/ai\/issues\/[a-zA-Z0-9_-]+\/status$/.test(p)) {
+        const fp = p.split('/')[4];
+        const body = await readBody(req);
+        const nextStatus = body.status === 'resolved' ? 'resolved' : 'open';
+        db.prepare('UPDATE telemetry_issues SET status = ? WHERE fingerprint = ?').run(nextStatus, fp);
+        return sendJson(res, 200, { ok: true, fingerprint: fp, status: nextStatus });
+      }
+
+      if (method === 'GET' && /^\/internal\/ai\/traces\/[a-fA-F0-9]+$/.test(p)) {
+        const tid = p.split('/')[4].toLowerCase();
+        const spans = getAiTrace(db, tid);
+        return sendJson(res, 200, { ok: true, trace_id: tid, count: spans.length, spans });
+      }
+
+      return sendJson(res, 404, { code: 'NOT_FOUND', message: '诊断接口不存在' });
+    }
+    // Health & Version Check
+    if (method === 'GET' && p === '/api/v1/health') {
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.2.2', time: new Date().toISOString() });
+    }
+
+    if (method === 'GET' && p === '/api/v1/version') {
+      return sendJson(res, 200, {
+        ok: true,
+        latestVersion: '1.2.2',
+        minSupportedVersion: '1.2.0',
+        downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/your-org/jubaodesk/releases/latest',
+        releaseNotes: [
+          '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
+          '接入 AnyMail Cloud v2.3 真邮箱验证码注册与找回密码全流程',
+          '新增系统托盘后台驻留、开机自启、实时在线心跳与分组管理',
+          '全链路安全加固：防撞库限流、改密自动吊销旧端会话、VP9 零残影渲染',
+        ],
+        publishedAt: '2026-12-17T05:00:00Z',
+      });
+    }
+
+    // ============ AUTH (AnyMail Cloud v2.3 Security Standard) ============
+    const checkOtpRateLimit = (email, purpose, ip) => {
+      const nowMs = Date.now();
+      const recentEmail = db
+        .prepare('SELECT created_at FROM email_verifications WHERE email = ? AND purpose = ? ORDER BY id DESC LIMIT 1')
+        .get(email, purpose);
+      if (recentEmail && nowMs - new Date(recentEmail.created_at).getTime() < 60 * 1000) {
+        const waitSec = Math.ceil((60 * 1000 - (nowMs - new Date(recentEmail.created_at).getTime())) / 1000);
+        return { limited: true, message: `发送过于频繁，请 ${waitSec} 秒后再试`, waitSec };
+      }
+      const oneHourAgo = new Date(nowMs - 3600 * 1000).toISOString();
+      const ipCount = db
+        .prepare('SELECT COUNT(*) as c FROM email_verifications WHERE ip = ? AND created_at >= ?')
+        .get(ip, oneHourAgo).c;
+      if (ipCount >= 10) {
+        return { limited: true, message: '当前网络请求验证码过于频繁，请 1 小时后再试', waitSec: 3600 };
+      }
+      return { limited: false };
+    };
+
+    const verifyOtpSecure = (email, purpose, rawCode) => {
+      const row = db
+        .prepare('SELECT * FROM email_verifications WHERE email = ? AND purpose = ? AND used = 0 ORDER BY id DESC LIMIT 1')
+        .get(email, purpose);
+      if (!row || new Date(row.expires_at).getTime() < Date.now()) {
+        return { ok: false, message: '邮箱验证码无效或已过期，请重新获取' };
+      }
+      const expectedHash = hashOtp(email, purpose, rawCode);
+      if (row.code_hash !== expectedHash) {
+        const nextAttempts = Number(row.attempts || 0) + 1;
+        if (nextAttempts >= 5) {
+          db.prepare('UPDATE email_verifications SET attempts = ?, used = 1 WHERE id = ?').run(nextAttempts, row.id);
+          return { ok: false, message: '验证码连续错误 5 次已失效，请重新获取' };
+        }
+        db.prepare('UPDATE email_verifications SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+        return { ok: false, message: `邮箱验证码错误（还可尝试 ${5 - nextAttempts} 次）` };
+      }
+      db.prepare('UPDATE email_verifications SET used = 1 WHERE id = ?').run(row.id);
+      return { ok: true };
+    };
+
+    if (method === 'POST' && p === '/api/v1/auth/send-register-code') {
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return sendJson(res, 400, { code: 'INVALID_EMAIL', message: '请输入有效的电子邮箱地址' });
+      }
+      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      if (existing) {
+        return sendJson(res, 409, { code: 'EMAIL_EXISTS', message: '该邮箱已被注册，请直接登录或找回密码' });
+      }
+      const ip = getClientIp(req);
+      const rl = checkOtpRateLimit(email, 'register', ip);
+      if (rl.limited) {
+        return sendJson(res, 429, { code: 'RATE_LIMITED', message: rl.message, retryAfter: rl.waitSec });
+      }
+
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      const now = new Date();
+      const expires = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+      try {
+        await sendVerificationEmailViaAnyMail(email, code, 'register');
+      } catch (mailErr) {
+        return sendJson(res, 502, {
+          code: 'MAIL_SEND_FAILED',
+          message: `验证码邮件发送失败：${String(mailErr?.message || mailErr)}`,
+        });
+      }
+
+      // Invalidate any previous unused codes for this email/purpose and store SHA-256 hash only
+      db.prepare("UPDATE email_verifications SET used = 1 WHERE email = ? AND purpose = 'register' AND used = 0").run(email);
+      db.prepare(
+        `INSERT INTO email_verifications (email, purpose, code_hash, code, attempts, ip, expires_at, used, created_at)
+         VALUES (?, 'register', ?, '', 0, ?, ?, 0, ?)`
+      ).run(email, hashOtp(email, 'register', code), ip, expires, now.toISOString());
+
+      return sendJson(res, 200, { ok: true, message: '6 位邮箱验证码已发送，请查收邮件（10 分钟内有效）' });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/register') {
+      const body = await readBody(req);
+      const username = String(body.username || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      const emailCode = String(body.emailCode || body.code || '').trim();
+
+      if (username.length < 2 || username.length > 32) {
+        return sendJson(res, 400, { code: 'INVALID_USERNAME', message: '用户名长度需在 2–32 个字符之间' });
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return sendJson(res, 400, { code: 'INVALID_EMAIL', message: '请输入有效的电子邮箱地址' });
+      }
+      if (password.length < 6) {
+        return sendJson(res, 400, { code: 'WEAK_PASSWORD', message: '密码长度至少需要 6 位' });
+      }
+      if (!/^\d{6}$/.test(emailCode)) {
+        return sendJson(res, 400, { code: 'EMAIL_CODE_REQUIRED', message: '请输入 6 位邮箱验证码' });
+      }
+
+      const dup = db.prepare('SELECT id FROM users WHERE username = ? OR email = ?').get(username, email);
+      if (dup) {
+        return sendJson(res, 409, { code: 'USER_EXISTS', message: '该用户名或邮箱已被注册' });
+      }
+
+      const otpCheck = verifyOtpSecure(email, 'register', emailCode);
+      if (!otpCheck.ok) {
+        return sendJson(res, 400, { code: 'INVALID_EMAIL_CODE', message: otpCheck.message });
+      }
+
+      const { hash, salt } = hashPassword(password);
+      const now = new Date().toISOString();
+      const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+      const ip = getClientIp(req);
+      const geo = await lookupGeoIp(ip);
+      const location = [geo.region, geo.city].filter(Boolean).join(' · ') || geo.country;
+
+      const ins = db
+        .prepare(
+          `INSERT INTO users (username, email, password_hash, salt, role, status, avatar_color, created_at, last_login_at, last_login_ip, last_login_country, last_login_location, last_device_name)
+           VALUES (?, ?, ?, ?, 'user', 'active', ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          username,
+          email,
+          hash,
+          salt,
+          color,
+          now,
+          now,
+          ip,
+          geo.country,
+          location,
+          String(body.deviceName || 'Windows PC')
+        );
+
+      const uid = Number(ins.lastInsertRowid);
+      db.prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)').run(uid, '我的电脑', now);
+      db.prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)').run(uid, '常用设备', now);
+
+      db.prepare(
+        `INSERT INTO login_logs (user_id, username, email, ip, country, region, city, isp, device_id, device_name, os_info, user_agent, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'register_login', ?)`
+      ).run(
+        uid,
+        username,
+        email,
+        ip,
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.isp,
+        String(body.deviceId || ''),
+        String(body.deviceName || ''),
+        String(body.osInfo || ''),
+        String(req.headers['user-agent'] || ''),
+        now
+      );
+
+      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+      const token = signToken({ uid, role: user.role, tv: Number(user.token_version || 1) });
+      return sendJson(res, 201, { token, user: sanitizeUser(user) });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/login') {
+      const body = await readBody(req);
+      const account = String(body.account || body.username || body.email || '').trim();
+      const password = String(body.password || '');
+      const ip = getClientIp(req);
+      const loginRl = checkLoginRateLimit(ip, account);
+      if (loginRl.limited) {
+        return sendJson(res, 429, {
+          code: 'LOGIN_RATE_LIMITED',
+          message: `登录失败次数过多，请 ${Math.ceil(loginRl.retryAfter / 60)} 分钟后再试`,
+          retryAfter: loginRl.retryAfter,
+        });
+      }
+      const geo = await lookupGeoIp(ip);
+      const location = [geo.region, geo.city].filter(Boolean).join(' · ') || geo.country;
+      const now = new Date().toISOString();
+
+      const user = db
+        .prepare('SELECT * FROM users WHERE username = ? OR email = ?')
+        .get(account, account.toLowerCase());
+
+      if (!user || !verifyPassword(password, user.password_hash, user.salt)) {
+        recordLoginFailure(ip, account);
+        db.prepare(
+          `INSERT INTO login_logs (user_id, username, email, ip, country, region, city, isp, device_id, device_name, os_info, user_agent, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?)`
+        ).run(
+          user?.id || null,
+          account || 'unknown',
+          user?.email || '',
+          ip,
+          geo.country,
+          geo.region,
+          geo.city,
+          geo.isp,
+          String(body.deviceId || ''),
+          String(body.deviceName || ''),
+          String(body.osInfo || ''),
+          String(req.headers['user-agent'] || ''),
+          now
+        );
+        return sendJson(res, 401, { code: 'INVALID_CREDENTIALS', message: '账号或密码错误' });
+      }
+
+      clearLoginFailure(ip, account);
+
+      if (user.status !== 'active') {
+        return sendJson(res, 403, { code: 'ACCOUNT_DISABLED', message: '该账号已被管理员停用' });
+      }
+
+      db.prepare(
+        `UPDATE users SET last_login_at = ?, last_login_ip = ?, last_login_country = ?, last_login_location = ?, last_device_name = ? WHERE id = ?`
+      ).run(now, ip, geo.country, location, String(body.deviceName || user.last_device_name || ''), user.id);
+
+      db.prepare(
+        `INSERT INTO login_logs (user_id, username, email, ip, country, region, city, isp, device_id, device_name, os_info, user_agent, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?)`
+      ).run(
+        user.id,
+        user.username,
+        user.email,
+        ip,
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.isp,
+        String(body.deviceId || ''),
+        String(body.deviceName || ''),
+        String(body.osInfo || ''),
+        String(req.headers['user-agent'] || ''),
+        now
+      );
+
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+      const token = signToken({ uid: user.id, role: user.role, tv: Number(updated.token_version || 1) });
+      return sendJson(res, 200, { token, user: sanitizeUser(updated) });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/forgot-password') {
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+      if (!user) {
+        return sendJson(res, 404, { code: 'EMAIL_NOT_FOUND', message: '未找到该邮箱对应的账号' });
+      }
+      const ip = getClientIp(req);
+      const rl = checkOtpRateLimit(email, 'reset', ip);
+      if (rl.limited) {
+        return sendJson(res, 429, { code: 'RATE_LIMITED', message: rl.message, retryAfter: rl.waitSec });
+      }
+
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      const now = new Date();
+      const expires = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+      try {
+        await sendVerificationEmailViaAnyMail(email, code, 'reset');
+      } catch (mailErr) {
+        return sendJson(res, 502, {
+          code: 'MAIL_SEND_FAILED',
+          message: `重置邮件发送失败：${String(mailErr?.message || mailErr)}`,
+        });
+      }
+
+      db.prepare("UPDATE email_verifications SET used = 1 WHERE email = ? AND purpose = 'reset' AND used = 0").run(email);
+      db.prepare(
+        `INSERT INTO email_verifications (email, purpose, code_hash, code, attempts, ip, expires_at, used, created_at)
+         VALUES (?, 'reset', ?, '', 0, ?, ?, 0, ?)`
+      ).run(email, hashOtp(email, 'reset', code), ip, expires, now.toISOString());
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: '6 位重置验证码已发送至您的邮箱（10 分钟内有效）',
+      });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/reset-password') {
+      const body = await readBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      const code = String(body.code || '').trim();
+      const newPassword = String(body.newPassword || '');
+      if (newPassword.length < 6) {
+        return sendJson(res, 400, { code: 'WEAK_PASSWORD', message: '新密码至少需要 6 位' });
+      }
+      const user = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+      if (!user) {
+        return sendJson(res, 404, { code: 'EMAIL_NOT_FOUND', message: '未找到该邮箱对应的账号' });
+      }
+      const otpCheck = verifyOtpSecure(email, 'reset', code);
+      if (!otpCheck.ok) {
+        return sendJson(res, 400, { code: 'INVALID_CODE', message: otpCheck.message });
+      }
+      const { hash, salt } = hashPassword(newPassword);
+      db.prepare('UPDATE users SET password_hash = ?, salt = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(
+        hash,
+        salt,
+        user.id
+      );
+      return sendJson(res, 200, { ok: true, message: '密码已成功重置，请使用新密码登录' });
+    }
+
+    if (method === 'GET' && p === '/api/v1/auth/me') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+      const pageSize = Math.min(50, Math.max(1, Number(url.searchParams.get('pageSize') || 10)));
+      const statusFilter = (url.searchParams.get('status') || 'all').trim();
+      const offset = (page - 1) * pageSize;
+
+      let where = 'WHERE user_id = ?';
+      const params = [user.id];
+      if (statusFilter === 'success') {
+        where += " AND status != 'failed'";
+      } else if (statusFilter === 'failed') {
+        where += " AND status = 'failed'";
+      }
+
+      const total = db.prepare(`SELECT COUNT(*) as c FROM login_logs ${where}`).get(...params).c;
+      const recentLogins = db
+        .prepare(
+          `SELECT id, ip, country, region, city, isp, device_name, os_info, status, created_at
+           FROM login_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`
+        )
+        .all(...params, pageSize, offset);
+
+      return sendJson(res, 200, {
+        user: sanitizeUser(user),
+        recentLogins,
+        pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+      });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/change-password') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      if (!verifyPassword(String(body.oldPassword || ''), user.password_hash, user.salt)) {
+        return sendJson(res, 400, { code: 'WRONG_PASSWORD', message: '原密码不正确' });
+      }
+      const nextPwd = String(body.newPassword || '');
+      if (nextPwd.length < 6) {
+        return sendJson(res, 400, { code: 'WEAK_PASSWORD', message: '新密码至少需要 6 位' });
+      }
+      const { hash, salt } = hashPassword(nextPwd);
+      const nextTv = Number(user.token_version || 1) + 1;
+      db.prepare('UPDATE users SET password_hash = ?, salt = ?, token_version = ? WHERE id = ?').run(hash, salt, nextTv, user.id);
+      const nextToken = signToken({ uid: user.id, role: user.role, tv: nextTv });
+      return sendJson(res, 200, { ok: true, token: nextToken, message: '登录密码已修改，其他设备会话已自动下线' });
+    }
+
+    // ============ GROUPS & DEVICES ============
+    if (method === 'GET' && p === '/api/v1/groups') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const groups = db.prepare('SELECT id, name, created_at FROM device_groups WHERE user_id = ? ORDER BY id ASC').all(user.id);
+      return sendJson(res, 200, { groups });
+    }
+
+    if (method === 'POST' && p === '/api/v1/groups') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(res, 400, { code: 'INVALID_NAME', message: '分组名称不能为空' });
+      const dup = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, name);
+      if (dup) return sendJson(res, 409, { code: 'GROUP_EXISTS', message: '已存在同名分组' });
+      const now = new Date().toISOString();
+      const ins = db.prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)').run(user.id, name, now);
+      return sendJson(res, 201, { id: Number(ins.lastInsertRowid), name, created_at: now });
+    }
+
+    if (method === 'PUT' && /^\/api\/v1\/groups\/\d+$/.test(p)) {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const id = Number(p.split('/').pop());
+      const body = await readBody(req);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(res, 400, { code: 'INVALID_NAME', message: '分组名称不能为空' });
+      const existing = db.prepare('SELECT id FROM device_groups WHERE id = ? AND user_id = ?').get(id, user.id);
+      if (!existing) return sendJson(res, 404, { code: 'NOT_FOUND', message: '分组不存在' });
+      const dup = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ? AND id != ?').get(user.id, name, id);
+      if (dup) return sendJson(res, 409, { code: 'GROUP_EXISTS', message: '已存在同名分组' });
+      db.prepare('UPDATE device_groups SET name = ? WHERE id = ? AND user_id = ?').run(name, id, user.id);
+      return sendJson(res, 200, { ok: true, id, name });
+    }
+
+    if (method === 'DELETE' && /^\/api\/v1\/groups\/\d+$/.test(p)) {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const id = Number(p.split('/').pop());
+      const existing = db.prepare('SELECT id FROM device_groups WHERE id = ? AND user_id = ?').get(id, user.id);
+      if (!existing) return sendJson(res, 404, { code: 'NOT_FOUND', message: '分组不存在' });
+      db.prepare('UPDATE devices SET group_id = NULL WHERE group_id = ? AND user_id = ?').run(id, user.id);
+      db.prepare('DELETE FROM device_groups WHERE id = ? AND user_id = ?').run(id, user.id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && p === '/api/v1/devices/heartbeat') {
+      const body = await readBody(req);
+      const remoteId = String(body.remoteId || body.deviceId || '').replace(/\D/g, '');
+      if (remoteId.length < 6) {
+        return sendJson(res, 400, { code: 'INVALID_DEVICE_ID', message: '无效设备 ID' });
+      }
+      const now = new Date().toISOString();
+      const hostname = String(body.hostname || '').trim();
+      const osName = String(body.osName || '').trim();
+      db.prepare(
+        `UPDATE devices
+         SET is_online = 1,
+             last_seen_at = ?,
+             hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+             os_name = CASE WHEN ? != '' THEN ? ELSE os_name END
+         WHERE remote_id = ?`
+      ).run(now, hostname, hostname, osName, osName, remoteId);
+      return sendJson(res, 200, { ok: true, time: now });
+    }
+
+    if (method === 'GET' && p === '/api/v1/devices') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      refreshStaleDevicesOffline();
+      const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+      const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 10)));
+      const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+      const filter = (url.searchParams.get('filter') || 'all').trim();
+      const groupFilter = (url.searchParams.get('group') || 'all').trim();
+
+      let where = 'WHERE d.user_id = ?';
+      const params = [user.id];
+      if (filter === 'online') where += ' AND d.is_online = 1';
+      else if (filter === 'quick') where += " AND d.has_quick_access = 1 AND d.quick_password_enc != ''";
+      if (groupFilter !== 'all') {
+        where += ' AND g.name = ?';
+        params.push(groupFilter);
+      }
+      if (q) {
+        where += ' AND (LOWER(d.name) LIKE ? OR d.remote_id LIKE ? OR LOWER(COALESCE(g.name, \'\')) LIKE ?)';
+        const like = `%${q}%`;
+        params.push(like, `%${q.replace(/\s+/g, '')}%`, like);
+      }
+
+      const total = db
+        .prepare(`SELECT COUNT(*) as c FROM devices d LEFT JOIN device_groups g ON d.group_id = g.id ${where}`)
+        .get(...params).c;
+
+      const offset = (page - 1) * pageSize;
+      const rows = db
+        .prepare(
+          `SELECT d.*, g.name as group_name
+           FROM devices d
+           LEFT JOIN device_groups g ON d.group_id = g.id
+           ${where}
+           ORDER BY d.is_online DESC, d.id DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params, pageSize, offset);
+      const devices = rows.map((r) => ({
+        id: r.id,
+        groupId: r.group_id,
+        groupName: r.group_name || '未分组',
+        name: r.name,
+        remoteId: r.remote_id,
+        quickPassword: decryptText(r.quick_password_enc),
+        hasQuickAccess: Boolean(r.has_quick_access && r.quick_password_enc),
+        description: r.description || '',
+        osName: r.os_name || 'Windows',
+        hostname: r.hostname || '',
+        isOnline: Boolean(r.is_online),
+        lastSeenAt: r.last_seen_at,
+        createdAt: r.created_at,
+      }));
+      const groups = db.prepare('SELECT id, name FROM device_groups WHERE user_id = ? ORDER BY id ASC').all(user.id);
+      return sendJson(res, 200, {
+        devices,
+        groups,
+        pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+      });
+    }
+
+    if (method === 'POST' && p === '/api/v1/devices') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      const name = String(body.name || '').trim();
+      const remoteId = String(body.remoteId || '').replace(/\D/g, '');
+      if (!name || remoteId.length < 6) {
+        return sendJson(res, 400, { code: 'INVALID_DEVICE', message: '请填写设备名称与有效的设备 ID' });
+      }
+      let groupId = body.groupId ? Number(body.groupId) : null;
+      if (!groupId && body.groupName) {
+        const gName = String(body.groupName).trim();
+        const existingG = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, gName);
+        if (existingG) {
+          groupId = existingG.id;
+        } else {
+          const insG = db
+            .prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)')
+            .run(user.id, gName, new Date().toISOString());
+          groupId = Number(insG.lastInsertRowid);
+        }
+      }
+      const pwd = String(body.quickPassword || '').trim();
+      const now = new Date().toISOString();
+      const ins = db
+        .prepare(
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          user.id,
+          groupId,
+          name,
+          remoteId,
+          pwd ? encryptText(pwd) : '',
+          pwd ? 1 : 0,
+          String(body.description || ''),
+          String(body.osName || 'Windows'),
+          String(body.hostname || name),
+          now,
+          now
+        );
+      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid) });
+    }
+
+    if (method === 'PUT' && /^\/api\/v1\/devices\/\d+$/.test(p)) {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const id = Number(p.split('/').pop());
+      const existing = db.prepare('SELECT * FROM devices WHERE id = ? AND user_id = ?').get(id, user.id);
+      if (!existing) return sendJson(res, 404, { code: 'NOT_FOUND', message: '设备不存在' });
+      const body = await readBody(req);
+      const name = String(body.name ?? existing.name).trim();
+      const groupId = body.groupId !== undefined ? (body.groupId ? Number(body.groupId) : null) : existing.group_id;
+      const desc = String(body.description ?? existing.description);
+      let encPwd = existing.quick_password_enc;
+      let hasQuick = existing.has_quick_access;
+      if (body.quickPassword !== undefined) {
+        const pwd = String(body.quickPassword || '').trim();
+        encPwd = pwd ? encryptText(pwd) : '';
+        hasQuick = pwd ? 1 : 0;
+      }
+      db.prepare(
+        `UPDATE devices SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, description = ? WHERE id = ?`
+      ).run(name, groupId, encPwd, hasQuick, desc, id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'DELETE' && /^\/api\/v1\/devices\/\d+$/.test(p)) {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const id = Number(p.split('/').pop());
+      db.prepare('DELETE FROM devices WHERE id = ? AND user_id = ?').run(id, user.id);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && p === '/api/v1/sessions') {
+      const user = getAuthUser(req);
+      const body = await readBody(req);
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO session_logs (user_id, source_device_id, target_device_id, target_name, mode, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(
+        user?.id || null,
+        String(body.sourceDeviceId || ''),
+        String(body.targetDeviceId || ''),
+        String(body.targetName || ''),
+        String(body.mode || 'desktop'),
+        now
+      );
+      return sendJson(res, 201, { ok: true });
+    }
+
+    // ============ GLOBAL ADMIN PORTAL APIs ============
+    if (p.startsWith('/api/v1/admin/')) {
+      const admin = getAuthUser(req);
+      if (!admin || admin.role !== 'admin') {
+        return sendJson(res, 403, { code: 'FORBIDDEN', message: '需要总后台管理员权限' });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/overview') {
+        refreshStaleDevicesOffline();
+        const totalUsers = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
+        const activeUsers = db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'active'").get().c;
+        const totalDevices = db.prepare('SELECT COUNT(*) as c FROM devices').get().c;
+        const onlineDevices = db.prepare('SELECT COUNT(*) as c FROM devices WHERE is_online = 1').get().c;
+        const totalLogins = db.prepare('SELECT COUNT(*) as c FROM login_logs').get().c;
+        const totalSessions = db.prepare('SELECT COUNT(*) as c FROM session_logs').get().c;
+        const countryStats = db
+          .prepare('SELECT country, COUNT(*) as count FROM login_logs GROUP BY country ORDER BY count DESC LIMIT 8')
+          .all();
+        const dbSizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
+        return sendJson(res, 200, {
+          kpi: {
+            totalUsers,
+            activeUsers,
+            totalDevices,
+            onlineDevices,
+            totalLogins,
+            totalSessions,
+            dbSizeBytes,
+          },
+          countryStats,
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/users') {
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const statusFilter = (url.searchParams.get('status') || 'all').trim();
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+
+        let where = 'WHERE 1=1';
+        const params = [];
+        if (statusFilter === 'active' || statusFilter === 'disabled') {
+          where += ' AND u.status = ?';
+          params.push(statusFilter);
+        }
+        if (q) {
+          where +=
+            " AND (LOWER(u.username) LIKE ? OR LOWER(u.email) LIKE ? OR COALESCE(u.last_login_ip, '') LIKE ? OR LOWER(COALESCE(u.last_login_country, '')) LIKE ?)";
+          const like = `%${q}%`;
+          params.push(like, like, like, like);
+        }
+
+        const total = db.prepare(`SELECT COUNT(*) as c FROM users u ${where}`).get(...params).c;
+        const rows = db
+          .prepare(
+            `SELECT u.*,
+              (SELECT COUNT(*) FROM devices d WHERE d.user_id = u.id) as device_count,
+              (SELECT COUNT(*) FROM login_logs l WHERE l.user_id = u.id) as login_count
+             FROM users u ${where} ORDER BY u.id DESC LIMIT ? OFFSET ?`
+          )
+          .all(...params, pageSize, offset);
+
+        return sendJson(res, 200, {
+          users: rows.map((u) => ({
+            ...sanitizeUser(u),
+            deviceCount: u.device_count,
+            loginCount: u.login_count,
+          })),
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'PUT' && /^\/api\/v1\/admin\/users\/\d+\/status$/.test(p)) {
+        const id = Number(p.split('/')[5]);
+        const body = await readBody(req);
+        const status = body.status === 'disabled' ? 'disabled' : 'active';
+        db.prepare('UPDATE users SET status = ? WHERE id = ? AND role != ?').run(status, id, 'admin');
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (method === 'DELETE' && /^\/api\/v1\/admin\/users\/\d+$/.test(p)) {
+        const id = Number(p.split('/').pop());
+        db.prepare("DELETE FROM users WHERE id = ? AND role != 'admin'").run(id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/devices') {
+        refreshStaleDevicesOffline();
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const statusFilter = (url.searchParams.get('status') || 'all').trim();
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+
+        let where = 'WHERE 1=1';
+        const params = [];
+        if (statusFilter === 'online') where += ' AND d.is_online = 1';
+        else if (statusFilter === 'offline') where += ' AND d.is_online = 0';
+        if (q) {
+          where +=
+            " AND (LOWER(d.name) LIKE ? OR d.remote_id LIKE ? OR LOWER(u.username) LIKE ? OR LOWER(COALESCE(g.name, '')) LIKE ?)";
+          const like = `%${q}%`;
+          params.push(like, `%${q.replace(/\s+/g, '')}%`, like, like);
+        }
+
+        const total = db
+          .prepare(
+            `SELECT COUNT(*) as c FROM devices d JOIN users u ON d.user_id = u.id LEFT JOIN device_groups g ON d.group_id = g.id ${where}`
+          )
+          .get(...params).c;
+
+        const rows = db
+          .prepare(
+            `SELECT d.id, d.name, d.remote_id, d.has_quick_access, d.os_name, d.hostname, d.is_online, d.last_seen_at, d.created_at,
+                    u.username as owner_username, u.email as owner_email, g.name as group_name
+             FROM devices d
+             JOIN users u ON d.user_id = u.id
+             LEFT JOIN device_groups g ON d.group_id = g.id
+             ${where}
+             ORDER BY d.is_online DESC, d.id DESC
+             LIMIT ? OFFSET ?`
+          )
+          .all(...params, pageSize, offset);
+        return sendJson(res, 200, {
+          devices: rows,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'DELETE' && /^\/api\/v1\/admin\/devices\/\d+$/.test(p)) {
+        const id = Number(p.split('/').pop());
+        db.prepare('DELETE FROM devices WHERE id = ?').run(id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/login-logs') {
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const statusFilter = (url.searchParams.get('status') || 'all').trim();
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+
+        let where = 'WHERE 1=1';
+        const params = [];
+        if (statusFilter === 'failed') where += " AND status = 'failed'";
+        else if (statusFilter === 'success') where += " AND status != 'failed'";
+        if (q) {
+          where +=
+            " AND (LOWER(username) LIKE ? OR LOWER(email) LIKE ? OR ip LIKE ? OR LOWER(country) LIKE ? OR LOWER(city) LIKE ?)";
+          const like = `%${q}%`;
+          params.push(like, like, like, like, like);
+        }
+
+        const total = db.prepare(`SELECT COUNT(*) as c FROM login_logs ${where}`).get(...params).c;
+        const rows = db
+          .prepare(`SELECT * FROM login_logs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+          .all(...params, pageSize, offset);
+        return sendJson(res, 200, {
+          logs: rows,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/session-logs') {
+        const rows = db
+          .prepare(
+            `SELECT s.*, u.username FROM session_logs s LEFT JOIN users u ON s.user_id = u.id ORDER BY s.id DESC LIMIT 200`
+          )
+          .all();
+        return sendJson(res, 200, { sessions: rows });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/db/tables') {
+        const tables = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all()
+          .map((t) => ({
+            name: t.name,
+            count: db.prepare(`SELECT COUNT(*) as c FROM "${t.name}"`).get().c,
+          }));
+        return sendJson(res, 200, { dbPath: DB_PATH, tables });
+      }
+
+      if (method === 'GET' && /^\/api\/v1\/admin\/db\/table\/[a-z_]+$/.test(p)) {
+        const table = p.split('/').pop();
+        const allowed = ['users', 'device_groups', 'devices', 'login_logs', 'session_logs', 'password_resets', 'email_verifications', 'telemetry_issues', 'telemetry_events'];
+        if (!allowed.includes(table)) return sendJson(res, 400, { message: '无效数据表' });
+        const rows = db.prepare(`SELECT * FROM "${table}" ORDER BY id DESC LIMIT 100`).all();
+        // Mask secrets in DB inspector
+        const safeRows = rows.map((r) => {
+          const copy = { ...r };
+          if ('password_hash' in copy) copy.password_hash = '••••••••';
+          if ('salt' in copy) copy.salt = '••••••••';
+          if ('code_hash' in copy && copy.code_hash) copy.code_hash = '[SHA-256]';
+          if ('code' in copy && copy.code) copy.code = '••••••';
+          if ('quick_password_enc' in copy && copy.quick_password_enc) copy.quick_password_enc = '[AES-256-GCM]';
+          return copy;
+        });
+        return sendJson(res, 200, { table, rows: safeRows });
+      }
+    }
+
+    return sendJson(res, 404, { code: 'NOT_FOUND', message: '接口不存在' });
+  } catch (err) {
+    const status = Number(err?.statusCode || 500);
+    if (status >= 500) {
+      telemetry.captureException(
+        err,
+        { http_method: method, http_path: p, http_status: status, client_ip: getClientIp(req) },
+        { trace_id: traceId, span_id: spanId }
+      );
+    }
+    return sendJson(res, status, {
+      code: err?.code || 'INTERNAL_ERROR',
+      message: String(err?.message || err),
+    });
+  }
+});
+
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  console.log(`JubaoDesk Backend Platform running at http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
+});

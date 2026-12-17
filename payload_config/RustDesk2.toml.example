@@ -1,0 +1,13 @@
+rendezvous_server = 'desk.example.com:21116'
+nat_type = 1
+serial = 0
+
+[options]
+custom-rendezvous-server = 'desk.example.com'
+relay-server = 'desk.example.com'
+key = 'REPLACE_WITH_YOUR_ED25519_PUBLIC_KEY'
+approve-mode = 'password'
+verification-method = 'use-permanent-password'
+use-texture-render = 'N'
+enable-hwcodec = 'N'
+codec-preference = 'vp9'

@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build & Packaging Outputs
+dist/
+**/dist/
+dist-electron/
+**/dist-electron/
+stage_v120/
+release/
+payload/
+whitelabel/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.map
+SHA256SUMS.txt
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Runtime Databases & Private Payload Config
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+payload_config/RustDesk2.toml
+
+# Local Tooling & IDE / Agent Directories
+.agents/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

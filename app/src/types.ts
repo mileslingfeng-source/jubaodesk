@@ -1,0 +1,156 @@
+export interface AuthUser {
+  id: number;
+  username: string;
+  email: string;
+  role: string;
+  avatarColor: string;
+}
+
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  alias: string;
+  mode: 'desktop' | 'file' | 'view';
+  lastConnectedAt: string;
+}
+
+export interface ManagedDevice {
+  id: number | string;
+  groupId?: number | null;
+  groupName: string;
+  name: string;
+  remoteId: string;
+  quickPassword?: string;
+  hasQuickAccess: boolean;
+  description?: string;
+  osName?: string;
+  isOnline: boolean;
+  lastSeenAt: string;
+}
+
+export interface DeviceGroup {
+  id: number;
+  name: string;
+}
+
+export interface LoginAuditRow {
+  id?: number;
+  ip: string;
+  country: string;
+  region?: string;
+  city: string;
+  isp?: string;
+  device_name: string;
+  os_info?: string;
+  created_at: string;
+  status: string;
+}
+
+export interface BootstrapData {
+  deviceId: string;
+  hostname: string;
+  ready: boolean;
+  tempPassword: string;
+  quickAccessEnabled: boolean;
+  fixedPassword: string;
+  history: SessionRecord[];
+  authUser: AuthUser | null;
+  sessionExpired?: boolean;
+}
+
+declare global {
+  interface Window {
+    jubaodesk: {
+      minimize: () => Promise<void>;
+      maximize: () => Promise<boolean>;
+      close: () => Promise<void>;
+      copy: (text: string) => Promise<boolean>;
+      bootstrap: () => Promise<BootstrapData>;
+      readyCheck: () => Promise<{ ready: boolean }>;
+      refreshPassword: () => Promise<{ tempPassword: string; error?: string }>;
+      setQuickAccess: (
+        enabled: boolean,
+        fixedPassword: string
+      ) => Promise<{ ok: boolean; message: string; quickAccessEnabled?: boolean; fixedPassword?: string }>;
+      connect: (payload: {
+        id: string;
+        mode: 'desktop' | 'file' | 'view';
+        password?: string;
+        alias?: string;
+      }) => Promise<{ ok: boolean; error?: string; history: SessionRecord[] }>;
+      sendRegisterCode: (email: string) => Promise<{ ok: boolean; message: string }>;
+      register: (payload: { username: string; email: string; emailCode: string; password: string }) => Promise<{
+        ok: boolean;
+        user?: AuthUser;
+        message?: string;
+      }>;
+      login: (payload: { account: string; password: string }) => Promise<{
+        ok: boolean;
+        user?: AuthUser;
+        message?: string;
+      }>;
+      forgotPassword: (email: string) => Promise<{ ok: boolean; message: string; devCode?: string }>;
+      resetPassword: (payload: { email: string; code: string; newPassword: string }) => Promise<{
+        ok: boolean;
+        message: string;
+      }>;
+      changePassword: (payload: { oldPassword: string; newPassword: string }) => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        message: string;
+      }>;
+      getMe: (opts?: { page?: number; pageSize?: number; status?: string }) => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        user: AuthUser | null;
+        recentLogins: LoginAuditRow[];
+        pagination: PaginationMeta;
+      }>;
+      logout: () => Promise<{ ok: boolean }>;
+      listDevices: (opts?: { page?: number; pageSize?: number; q?: string; filter?: string; group?: string }) => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        devices: ManagedDevice[];
+        groups: DeviceGroup[];
+        pagination: PaginationMeta;
+      }>;
+      addDevice: (payload: {
+        name: string;
+        remoteId: string;
+        groupId?: number | null;
+        groupName?: string;
+        quickPassword?: string;
+        description?: string;
+      }) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      updateDevice: (
+        id: number | string,
+        payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string }
+      ) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      deleteDevice: (id: number | string) => Promise<{ ok: boolean; unauthorized?: boolean }>;
+      addGroup: (name: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      renameGroup: (id: number, name: string, oldName?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      deleteGroup: (id: number, name?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      getSettings: () => Promise<{ autoLaunch: boolean; version: string; minimizeToTray: boolean }>;
+      setAutoLaunch: (enabled: boolean) => Promise<{ ok: boolean; autoLaunch: boolean }>;
+      checkUpdate: () => Promise<{
+        ok: boolean;
+        currentVersion: string;
+        latestVersion?: string;
+        hasUpdate: boolean;
+        downloadUrl?: string;
+        releaseNotes?: string[];
+        message: string;
+      }>;
+      openExternal: (url: string) => Promise<boolean>;
+      quitApp: () => Promise<void>;
+      captureTelemetry?: (payload: Record<string, unknown>) => Promise<boolean>;
+      addBreadcrumb?: (category: string, message: string) => Promise<boolean>;
+    };
+  }
+}
