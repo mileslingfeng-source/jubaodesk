@@ -221,30 +221,28 @@ export function AuthPage({
                         ? '输入注册时绑定的邮箱'
                         : '用户名或电子邮箱'
                   }
-                  className={`h-11 w-full rounded-xl border border-slate-200 bg-slate-50/80 pl-4 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15 ${
-                    mode === 'register' || mode === 'forgot' ? 'pr-28' : 'pr-4'
-                  }`}
+                  className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50/80 px-4 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
                 />
-                {(mode === 'register' || mode === 'forgot') && (
+              </div>
+              {(mode === 'register' || mode === 'forgot') && (
+                <div className="relative">
+                  <input
+                    required
+                    maxLength={6}
+                    value={emailCode}
+                    onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="输入 6 位邮箱验证码"
+                    className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50/80 pr-28 pl-4 font-mono text-sm tracking-[0.2em] text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                  />
                   <button
                     type="button"
                     disabled={sendingCode || cooldown > 0}
                     onClick={handleSendCode}
-                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 hover:bg-blue-100 disabled:opacity-50"
+                    className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-600 transition-colors hover:bg-blue-100 disabled:opacity-50"
                   >
                     {sendingCode ? '发送中...' : cooldown > 0 ? `${cooldown}s` : '获取验证码'}
                   </button>
-                )}
-              </div>
-              {(mode === 'register' || mode === 'forgot') && (
-                <input
-                  required
-                  maxLength={6}
-                  value={emailCode}
-                  onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="输入 6 位邮箱验证码"
-                  className="h-11 w-full rounded-xl border border-slate-200 bg-slate-50/80 px-4 font-mono text-sm tracking-[0.2em] text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/15"
-                />
+                </div>
               )}
               <input
                 required

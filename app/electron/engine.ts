@@ -45,6 +45,34 @@ export interface SessionRecord {
   lastConnectedAt: string;
 }
 
+export interface AppPreferences {
+  closeToTray: boolean;
+  randomPasswordLength: 6 | 8 | 10;
+  refreshPwdAfterSession: boolean;
+  accessControl: 'full' | 'view' | 'confirm';
+  directLanAccess: boolean;
+  displayQuality: 'auto' | 'best' | 'speed';
+  removeRemoteWallpaper: boolean;
+  showRemoteCursor: boolean;
+  enableAudio: boolean;
+  hardwareCodec: boolean;
+  telemetryOptIn: boolean;
+}
+
+export const DEFAULT_PREFERENCES: AppPreferences = {
+  closeToTray: true,
+  randomPasswordLength: 8,
+  refreshPwdAfterSession: false,
+  accessControl: 'full',
+  directLanAccess: false,
+  displayQuality: 'auto',
+  removeRemoteWallpaper: false,
+  showRemoteCursor: true,
+  enableAudio: true,
+  hardwareCodec: false,
+  telemetryOptIn: true,
+};
+
 export interface PersistedStore {
   tempPassword: string;
   quickAccessEnabled: boolean;
@@ -52,6 +80,7 @@ export interface PersistedStore {
   history: SessionRecord[];
   localDevices: LocalDevice[];
   localGroups: string[];
+  preferences?: Partial<AppPreferences>;
   authToken?: string;
   authUser?: {
     id: number;
@@ -68,12 +97,31 @@ function getStorePath(): string {
   return path.join(dir, 'client-state.json');
 }
 
-export function generateRandomPassword(): string {
+export function generateRandomPassword(length: 6 | 8 | 10 = 8): string {
+  const len = length === 6 || length === 10 ? length : 8;
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let out = '';
-  const bytes = crypto.randomBytes(8);
-  for (let i = 0; i < 8; i++) out += chars[bytes[i] % chars.length];
+  const bytes = crypto.randomBytes(len);
+  for (let i = 0; i < len; i++) out += chars[bytes[i] % chars.length];
   return out;
+}
+
+export function getPreferences(store?: PersistedStore): AppPreferences {
+  const s = store || loadStore();
+  const p = s.preferences || {};
+  return {
+    closeToTray: typeof p.closeToTray === 'boolean' ? p.closeToTray : DEFAULT_PREFERENCES.closeToTray,
+    randomPasswordLength: p.randomPasswordLength === 6 || p.randomPasswordLength === 10 ? p.randomPasswordLength : 8,
+    refreshPwdAfterSession: Boolean(p.refreshPwdAfterSession),
+    accessControl: p.accessControl === 'view' || p.accessControl === 'confirm' ? p.accessControl : 'full',
+    directLanAccess: Boolean(p.directLanAccess),
+    displayQuality: p.displayQuality === 'best' || p.displayQuality === 'speed' ? p.displayQuality : 'auto',
+    removeRemoteWallpaper: Boolean(p.removeRemoteWallpaper),
+    showRemoteCursor: typeof p.showRemoteCursor === 'boolean' ? p.showRemoteCursor : true,
+    enableAudio: typeof p.enableAudio === 'boolean' ? p.enableAudio : true,
+    hardwareCodec: Boolean(p.hardwareCodec),
+    telemetryOptIn: typeof p.telemetryOptIn === 'boolean' ? p.telemetryOptIn : true,
+  };
 }
 
 export function loadStore(): PersistedStore {
@@ -81,13 +129,15 @@ export function loadStore(): PersistedStore {
   if (fs.existsSync(p)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as Partial<PersistedStore>;
+      const len = parsed.preferences?.randomPasswordLength === 6 || parsed.preferences?.randomPasswordLength === 10 ? parsed.preferences.randomPasswordLength : 8;
       return {
-        tempPassword: parsed.tempPassword || generateRandomPassword(),
+        tempPassword: parsed.tempPassword || generateRandomPassword(len),
         quickAccessEnabled: Boolean(parsed.quickAccessEnabled),
         fixedPassword: parsed.fixedPassword || '',
         history: Array.isArray(parsed.history) ? parsed.history : [],
         localDevices: Array.isArray(parsed.localDevices) ? parsed.localDevices : [],
         localGroups: Array.isArray(parsed.localGroups) && parsed.localGroups.length > 0 ? parsed.localGroups : ['我的电脑', '办公设备'],
+        preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
         authToken: parsed.authToken,
         authUser: parsed.authUser,
       };
@@ -96,12 +146,13 @@ export function loadStore(): PersistedStore {
     }
   }
   const initial: PersistedStore = {
-    tempPassword: generateRandomPassword(),
+    tempPassword: generateRandomPassword(8),
     quickAccessEnabled: false,
     fixedPassword: '',
     history: [],
     localDevices: [],
     localGroups: ['我的电脑', '办公设备'],
+    preferences: { ...DEFAULT_PREFERENCES },
   };
   saveStore(initial);
   return initial;
@@ -124,7 +175,12 @@ export function findEngineExe(): string | null {
   return null;
 }
 
-export function ensureSilentTransportConfig(): void {
+export function ensureSilentTransportConfig(forceWrite = false): void {
+  const prefs = getPreferences();
+  const approveMode = prefs.accessControl === 'confirm' ? 'both' : 'password';
+  const viewOnly = prefs.accessControl === 'view';
+  const quality = prefs.displayQuality === 'best' ? 'best' : prefs.displayQuality === 'speed' ? 'low' : 'balanced';
+
   const toml = [
     `rendezvous_server = '${INTERNAL_NODE.hostIp}:${INTERNAL_NODE.idPort}'`,
     `nat_type = 1`,
@@ -135,9 +191,17 @@ export function ensureSilentTransportConfig(): void {
     `relay-server = '${INTERNAL_NODE.hostIp}'`,
     `key = '${INTERNAL_NODE.publicKey}'`,
     `verification-method = 'use-permanent-password'`,
-    `approve-mode = 'password'`,
+    `approve-mode = '${approveMode}'`,
+    `direct-server = '${prefs.directLanAccess ? 'Y' : 'N'}'`,
+    `image-quality = '${quality}'`,
+    `enable-keyboard = '${viewOnly ? 'N' : 'Y'}'`,
+    `enable-clipboard = '${viewOnly ? 'N' : 'Y'}'`,
+    `enable-file-transfer = '${viewOnly ? 'N' : 'Y'}'`,
+    `enable-audio = '${prefs.enableAudio ? 'Y' : 'N'}'`,
+    `remove-wallpaper = '${prefs.removeRemoteWallpaper ? 'Y' : 'N'}'`,
+    `show-remote-cursor = '${prefs.showRemoteCursor ? 'Y' : 'N'}'`,
     `use-texture-render = 'N'`,
-    `enable-hwcodec = 'N'`,
+    `enable-hwcodec = '${prefs.hardwareCodec ? 'Y' : 'N'}'`,
     `codec-preference = 'vp9'`,
     ``,
   ].join('\n');
@@ -152,8 +216,9 @@ export function ensureSilentTransportConfig(): void {
     try {
       const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf-8') : '';
       if (
+        forceWrite ||
         !existing.includes(`custom-rendezvous-server = '${INTERNAL_NODE.hostIp}'`) ||
-        !existing.includes(`approve-mode = 'password'`) ||
+        !existing.includes(`approve-mode = '${approveMode}'`) ||
         !existing.includes(`use-texture-render = 'N'`)
       ) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -163,6 +228,15 @@ export function ensureSilentTransportConfig(): void {
       // non-admin silent skip
     }
   }
+}
+
+export function updatePreferences(patch: Partial<AppPreferences>): AppPreferences {
+  const store = loadStore();
+  const merged: AppPreferences = { ...getPreferences(store), ...patch };
+  store.preferences = merged;
+  saveStore(store);
+  ensureSilentTransportConfig(true);
+  return merged;
 }
 
 export async function getDeviceId(): Promise<string> {
@@ -302,7 +376,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.3.1 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.4.0 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

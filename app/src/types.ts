@@ -52,6 +52,20 @@ export interface LoginAuditRow {
   status: string;
 }
 
+export interface AppPreferences {
+  closeToTray: boolean;
+  randomPasswordLength: 6 | 8 | 10;
+  refreshPwdAfterSession: boolean;
+  accessControl: 'full' | 'view' | 'confirm';
+  directLanAccess: boolean;
+  displayQuality: 'auto' | 'best' | 'speed';
+  removeRemoteWallpaper: boolean;
+  showRemoteCursor: boolean;
+  enableAudio: boolean;
+  hardwareCodec: boolean;
+  telemetryOptIn: boolean;
+}
+
 export interface BootstrapData {
   deviceId: string;
   hostname: string;
@@ -136,7 +150,16 @@ declare global {
       addGroup: (name: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       renameGroup: (id: number, name: string, oldName?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       deleteGroup: (id: number, name?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
-      getSettings: () => Promise<{ autoLaunch: boolean; version: string; minimizeToTray: boolean }>;
+      getSettings: () => Promise<{
+        autoLaunch: boolean;
+        version: string;
+        minimizeToTray: boolean;
+        preferences: AppPreferences;
+      }>;
+      updateSettings: (patch: Partial<AppPreferences>) => Promise<{
+        ok: boolean;
+        preferences: AppPreferences;
+      }>;
       setAutoLaunch: (enabled: boolean) => Promise<{ ok: boolean; autoLaunch: boolean }>;
       checkUpdate: () => Promise<{
         ok: boolean;

@@ -42,6 +42,7 @@ const api = {
   renameGroup: (id: number, name: string, oldName?: string) => ipcRenderer.invoke('groups:rename', id, name, oldName),
   deleteGroup: (id: number, name?: string) => ipcRenderer.invoke('groups:delete', id, name),
   getSettings: () => ipcRenderer.invoke('app:get-settings'),
+  updateSettings: (patch: Record<string, unknown>) => ipcRenderer.invoke('app:update-settings', patch),
   setAutoLaunch: (enabled: boolean) => ipcRenderer.invoke('app:set-auto-launch', enabled),
   checkUpdate: () => ipcRenderer.invoke('app:check-update'),
   openExternal: (url: string) => ipcRenderer.invoke('app:open-external', url),

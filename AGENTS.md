@@ -10,3 +10,6 @@
    - Every functional or UI release MUST bump the semantic version across all packages using `scripts/bump_version.ps1 -Version <x.y.z>` and rebuild the installer before delivery.
 4. **Zero-Secret Commits**:
    - Never commit `.env.local`, server IPs, passwords, API keys, or SQLite `.db` files. Keep private production values in gitignored `.env.local` and `/etc/jubaodesk/platform.env`.
+5. **Dark-Mode & Form Contrast Guardrail**:
+   - Never combine light solid backgrounds (`bg-white`, `bg-blue-50`, `bg-slate-50`) with `dark:bg-gradient-to-*` without also resetting `dark:bg-[#...]` or `dark:bg-transparent` — in Tailwind v4, semi-transparent dark gradients sit on top of the light `background-color` and cause unreadable white-on-white states.
+   - Always place OTP "获取验证码" buttons on the right side of the 6-digit verification code input row (never inside the email input row).

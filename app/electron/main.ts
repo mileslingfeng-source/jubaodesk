@@ -7,6 +7,9 @@ import {
   getDeviceId,
   loadStore,
   saveStore,
+  getPreferences,
+  updatePreferences,
+  type AppPreferences,
   generateRandomPassword,
   applyEnginePassword,
   checkConnectionReady,
@@ -116,9 +119,12 @@ function createWindow() {
 
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   mainWindow.on('close', (e) => {
-    if (!isQuitting && tray) {
+    const prefs = getPreferences();
+    if (!isQuitting && tray && prefs.closeToTray) {
       e.preventDefault();
       mainWindow?.hide();
+    } else {
+      isQuitting = true;
     }
   });
 
@@ -147,7 +153,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.3.1');
+  desktopTelemetry.init(app.getVersion() || '1.4.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -192,8 +198,13 @@ ipcMain.handle('win:maximize', () => {
   return true;
 });
 ipcMain.handle('win:close', () => {
-  if (tray) mainWindow?.hide();
-  else mainWindow?.close();
+  const prefs = getPreferences();
+  if (tray && prefs.closeToTray) {
+    mainWindow?.hide();
+  } else {
+    isQuitting = true;
+    app.quit();
+  }
 });
 ipcMain.handle('app:quit', () => {
   desktopTelemetry.flush(true).catch(() => {});
@@ -208,17 +219,25 @@ ipcMain.handle('telemetry:breadcrumb', (_e, category: string, message: string) =
   desktopTelemetry.addBreadcrumb(category, message);
   return true;
 });
-ipcMain.handle('app:get-settings', () => ({
-  autoLaunch: app.getLoginItemSettings().openAtLogin,
-  version: app.getVersion() || '1.3.1',
-  minimizeToTray: Boolean(tray),
-}));
+ipcMain.handle('app:get-settings', () => {
+  const preferences = getPreferences();
+  return {
+    autoLaunch: app.getLoginItemSettings().openAtLogin,
+    version: app.getVersion() || '1.4.0',
+    minimizeToTray: Boolean(tray && preferences.closeToTray),
+    preferences,
+  };
+});
+ipcMain.handle('app:update-settings', (_e, patch: Partial<AppPreferences>) => {
+  const preferences = updatePreferences(patch || {});
+  return { ok: true, preferences };
+});
 ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.3.1';
+  const currentVersion = app.getVersion() || '1.4.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -297,7 +316,8 @@ ipcMain.handle('app:ready-check', async () => ({ ready: await checkConnectionRea
 
 ipcMain.handle('engine:refresh-password', async () => {
   const store = loadStore();
-  const nextPwd = generateRandomPassword();
+  const prefs = getPreferences(store);
+  const nextPwd = generateRandomPassword(prefs.randomPasswordLength);
   store.tempPassword = nextPwd;
   saveStore(store);
   if (!store.quickAccessEnabled || !store.fixedPassword) {

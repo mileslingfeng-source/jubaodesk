@@ -275,16 +275,8 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="电子邮箱（接收验证码）"
-                  className={`${inputCls} pr-28`}
+                  className={inputCls}
                 />
-                <button
-                  type="button"
-                  onClick={handleSendRegisterCode}
-                  disabled={loading || cooldown > 0}
-                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-100 disabled:opacity-50 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
-                >
-                  {cooldown > 0 ? `${cooldown}s` : '获取验证码'}
-                </button>
               </div>
 
               <div className="relative">
@@ -295,8 +287,16 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
                   value={emailCode}
                   onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="输入 6 位邮箱验证码"
-                  className={`${inputCls} font-mono tracking-[0.2em]`}
+                  className={`${inputCls} pr-28 font-mono tracking-[0.2em]`}
                 />
+                <button
+                  type="button"
+                  onClick={handleSendRegisterCode}
+                  disabled={loading || cooldown > 0}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-100 disabled:opacity-50 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                >
+                  {cooldown > 0 ? `${cooldown}s` : '获取验证码'}
+                </button>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -344,16 +344,8 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="输入注册时的电子邮箱"
-                  className={`${inputCls} pr-28`}
+                  className={inputCls}
                 />
-                <button
-                  type="button"
-                  onClick={handleSendResetCode}
-                  disabled={loading || cooldown > 0}
-                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-100 disabled:opacity-50 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
-                >
-                  {cooldown > 0 ? `${cooldown}s` : '获取验证码'}
-                </button>
               </div>
               <div className="relative">
                 <KeyRound className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />
@@ -363,8 +355,16 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
                   value={resetCode}
                   onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="输入 6 位重置验证码"
-                  className={`${inputCls} font-mono tracking-[0.2em]`}
+                  className={`${inputCls} pr-28 font-mono tracking-[0.2em]`}
                 />
+                <button
+                  type="button"
+                  onClick={handleSendResetCode}
+                  disabled={loading || cooldown > 0}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-lg bg-blue-50 px-2.5 py-1.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-100 disabled:opacity-50 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                >
+                  {cooldown > 0 ? `${cooldown}s` : '获取验证码'}
+                </button>
               </div>
               <div className="relative">
                 <Lock className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-slate-500" />

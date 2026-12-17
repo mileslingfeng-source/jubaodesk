@@ -1,20 +1,22 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowLeftRight, Monitor, UserCog, CheckCircle2, Search, X, Send } from 'lucide-react';
+import { ArrowLeftRight, Monitor, UserCog, Settings, CheckCircle2, Search, X, Send } from 'lucide-react';
 import { TitleBar } from './components/TitleBar';
 import { RemoteView, formatDeviceId } from './components/RemoteView';
 import { DevicesView } from './components/DevicesView';
 import { AccountView } from './components/AccountView';
+import { SettingsView } from './components/SettingsView';
 import { AuthModal } from './components/AuthModal';
 import type { BootstrapData } from './types';
 
-type NavTab = 'remote' | 'devices' | 'account';
+type NavTab = 'remote' | 'devices' | 'account' | 'settings';
 type ThemeMode = 'light' | 'dark';
 
 const NAV_ITEMS: { key: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { key: 'remote', label: '远程支持', icon: ArrowLeftRight },
   { key: 'devices', label: '设备', icon: Monitor },
   { key: 'account', label: '账户管理', icon: UserCog },
+  { key: 'settings', label: '设置', icon: Settings },
 ];
 
 function getInitialTheme(): ThemeMode {
@@ -35,7 +37,7 @@ export default function App() {
   const [quickQuery, setQuickQuery] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.3.1');
+  const [appVersion, setAppVersion] = useState('1.4.0');
 
   useEffect(() => {
     window.jubaodesk
@@ -198,7 +200,7 @@ export default function App() {
                     <motion.span
                       layoutId="nav-active-pill"
                       transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-                      className="absolute inset-0 rounded-xl bg-blue-50 ring-1 ring-blue-200/90 dark:bg-gradient-to-r dark:from-sky-500/20 dark:to-blue-600/12 dark:ring-sky-400/25"
+                      className="absolute inset-0 rounded-xl bg-blue-50 ring-1 ring-blue-200/90 dark:bg-[#162544] dark:ring-sky-400/35"
                     />
                   )}
                   <Icon className={`relative z-10 h-4 w-4 ${active ? 'text-blue-600 dark:text-sky-400' : ''}`} />
@@ -266,6 +268,22 @@ export default function App() {
                       onOpenAuth={() => setShowAuth(true)}
                       onUnauthorized={handleUnauthorized}
                       onLogout={handleLogout}
+                      onToast={showToast}
+                    />
+                  )}
+                  {tab === 'settings' && (
+                    <SettingsView
+                      hostname={data.hostname}
+                      version={appVersion}
+                      theme={theme}
+                      autoLaunch={autoLaunch}
+                      checkingUpdate={checkingUpdate}
+                      quickAccessEnabled={data.quickAccessEnabled}
+                      onToggleTheme={toggleTheme}
+                      onToggleAutoLaunch={handleToggleAutoLaunch}
+                      onCheckUpdate={handleCheckUpdate}
+                      onRefreshPassword={handleRefreshPassword}
+                      onGoRemote={() => setTab('remote')}
                       onToast={showToast}
                     />
                   )}

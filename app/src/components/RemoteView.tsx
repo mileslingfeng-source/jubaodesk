@@ -96,7 +96,7 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
         <motion.section
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          className="col-span-6 flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_8px_28px_rgba(15,23,42,0.05)] dark:border-white/[0.08] dark:bg-gradient-to-b dark:from-[#11192B] dark:to-[#0D1322] dark:shadow-[0_14px_38px_rgba(0,0,0,0.35)]"
+          className="col-span-6 flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_8px_28px_rgba(15,23,42,0.05)] dark:border-white/[0.08] dark:bg-[#11192B] dark:bg-gradient-to-b dark:from-[#11192B] dark:to-[#0D1322] dark:shadow-[0_14px_38px_rgba(0,0,0,0.35)]"
         >
           <div>
             <div className="flex items-center justify-between">
@@ -220,7 +220,7 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.05 }}
-          className="col-span-6 flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_8px_28px_rgba(15,23,42,0.05)] dark:border-white/[0.08] dark:bg-gradient-to-b dark:from-[#11192B] dark:to-[#0D1322] dark:shadow-[0_14px_38px_rgba(0,0,0,0.35)]"
+          className="col-span-6 flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white p-6 shadow-[0_8px_28px_rgba(15,23,42,0.05)] dark:border-white/[0.08] dark:bg-[#11192B] dark:bg-gradient-to-b dark:from-[#11192B] dark:to-[#0D1322] dark:shadow-[0_14px_38px_rgba(0,0,0,0.35)]"
         >
           <form onSubmit={handleConnectSubmit} className="flex h-full flex-col justify-between">
             <div>
