@@ -147,7 +147,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.2.2');
+  desktopTelemetry.init(app.getVersion() || '1.3.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -210,7 +210,7 @@ ipcMain.handle('telemetry:breadcrumb', (_e, category: string, message: string) =
 });
 ipcMain.handle('app:get-settings', () => ({
   autoLaunch: app.getLoginItemSettings().openAtLogin,
-  version: app.getVersion() || '1.2.2',
+  version: app.getVersion() || '1.3.0',
   minimizeToTray: Boolean(tray),
 }));
 ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
@@ -218,7 +218,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.2.2';
+  const currentVersion = app.getVersion() || '1.3.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
