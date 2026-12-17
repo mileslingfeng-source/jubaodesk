@@ -23,6 +23,16 @@ let tray: Tray | null = null;
 let isQuitting = false;
 type PersistedUser = { id: number; username: string; email: string; role: string; avatarColor: string };
 
+// Enforce single desktop instance (TeamViewer / ToDesk standard — prevent duplicate tray & config race)
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    showMainWindow();
+  });
+}
+
 function resolveAppIconPath(): string {
   const candidates = [
     path.resolve(process.resourcesPath || '', '../jubaodesk.ico'),
@@ -197,7 +207,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.4.1');
+  desktopTelemetry.init(app.getVersion() || '1.4.2');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -267,7 +277,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.4.1',
+    version: app.getVersion() || '1.4.2',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -281,7 +291,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.4.1';
+  const currentVersion = app.getVersion() || '1.4.2';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;

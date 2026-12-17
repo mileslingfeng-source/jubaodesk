@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.4.1',
-  buildSha: process.env.BUILD_SHA || 'prod-1.4.1',
+  version: '1.4.2',
+  buildSha: process.env.BUILD_SHA || 'prod-1.4.2',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -179,10 +179,13 @@ function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': process.env.JUBAODESK_CORS_ORIGIN || '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, traceparent, X-AI-Read-Key, Content-Encoding',
     'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cache-Control': 'no-store',
     ...extraHeaders,
   });
   res.end(body);
@@ -339,8 +342,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = await lookupGeoIp(ip);
       recordDownloadEvent(db, {
-        version: body.version || '1.4.1',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.4.1-x64.exe',
+        version: body.version || '1.4.2',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.4.2-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -395,14 +398,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.4.1', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.4.2', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.4.1',
-        minSupportedVersion: '1.4.1',
+        latestVersion: '1.4.2',
+        minSupportedVersion: '1.4.2',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -840,7 +843,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.4.1'),
+        appVersion: String(body.version || '1.4.2'),
         ip,
         geo,
       });
@@ -1136,6 +1139,14 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/v1/sessions') {
       const user = getAuthUser(req);
       const body = await readBody(req);
+      const sourceId = String(body.sourceDeviceId || '').replace(/\D/g, '');
+      const targetId = String(body.targetDeviceId || '').replace(/\D/g, '');
+      if (!targetId || targetId.length < 6) {
+        return sendJson(res, 400, { code: 'INVALID_TARGET', message: '目标设备 ID 无效' });
+      }
+      if (sourceId && sourceId === targetId) {
+        return sendJson(res, 400, { code: 'SELF_CONNECTION_FORBIDDEN', message: '不允许本机远程控制本机' });
+      }
       const now = new Date().toISOString();
       const ip = getClientIp(req);
       db.prepare(
@@ -1143,8 +1154,8 @@ const server = http.createServer(async (req, res) => {
          VALUES (?, ?, ?, ?, ?, ?)`
       ).run(
         user?.id || null,
-        String(body.sourceDeviceId || ''),
-        String(body.targetDeviceId || ''),
+        sourceId,
+        targetId,
         String(body.targetName || ''),
         String(body.mode || 'desktop'),
         now
@@ -1157,6 +1168,25 @@ const server = http.createServer(async (req, res) => {
         remoteSessions: 1,
       });
       return sendJson(res, 201, { ok: true });
+    }
+
+    if (method === 'GET' && p === '/api/v1/sessions/me') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+      const pageSize = Math.min(50, Math.max(1, Number(url.searchParams.get('pageSize') || 10)));
+      const total = db.prepare('SELECT COUNT(*) as c FROM session_logs WHERE user_id = ?').get(user.id).c;
+      const offset = (page - 1) * pageSize;
+      const rows = db
+        .prepare(
+          `SELECT id, source_device_id, target_device_id, target_name, mode, created_at
+           FROM session_logs WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`
+        )
+        .all(user.id, pageSize, offset);
+      return sendJson(res, 200, {
+        sessions: rows,
+        pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+      });
     }
 
     // ============ GLOBAL ADMIN PORTAL APIs ============

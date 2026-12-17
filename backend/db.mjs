@@ -148,10 +148,14 @@ export function hashOtp(email, purpose, code) {
     .digest('hex');
 }
 
-// Crypto helpers
+// Crypto helpers — enforce strong secret in production
+const RAW_SECRET = (process.env.JUBAODESK_SECRET || '').trim();
+if (process.env.NODE_ENV === 'production' && RAW_SECRET.length < 24) {
+  throw new Error('FATAL: JUBAODESK_SECRET must be set (>= 24 chars) in production mode');
+}
 const ENC_SECRET = crypto
   .createHash('sha256')
-  .update(process.env.JUBAODESK_SECRET || 'jubaodesk-local-dev-secret-2026-v1')
+  .update(RAW_SECRET || 'jubaodesk-local-dev-secret-2026-v1')
   .digest();
 
 export function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
@@ -203,7 +207,9 @@ export function verifyToken(token) {
   if (parts.length !== 3) return null;
   const [header, body, sig] = parts;
   const expected = crypto.createHmac('sha256', ENC_SECRET).update(`${header}.${body}`).digest('base64url');
-  if (sig !== expected) return null;
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   try {
     const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     if (data.exp && data.exp < Math.floor(Date.now() / 1000)) return null;

@@ -36,6 +36,9 @@ const DEFAULT_PREFS: AppPreferences = {
   randomPasswordLength: 8,
   refreshPwdAfterSession: false,
   accessControl: 'full',
+  allowClipboard: true,
+  allowFileTransfer: true,
+  allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
   removeRemoteWallpaper: false,
@@ -112,13 +115,17 @@ export function SettingsView({
 }: Props) {
   const [section, setSection] = useState<SettingsSection>('general');
   const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
+  const [whitelistDraft, setWhitelistDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     window.jubaodesk
       .getSettings()
       .then((res) => {
-        if (res.preferences) setPrefs(res.preferences);
+        if (res.preferences) {
+          setPrefs(res.preferences);
+          setWhitelistDraft(res.preferences.allowedIds || '');
+        }
       })
       .catch(() => {});
   }, []);
@@ -300,6 +307,56 @@ export function SettingsView({
                     </div>
                   }
                 />
+                <SettingRow
+                  title="允许远程剪贴板同步"
+                  description="关闭后可防止远程连接方读取或覆盖本机剪贴板中的敏感文本与代码"
+                  control={
+                    <Toggle
+                      checked={prefs.allowClipboard}
+                      disabled={saving || prefs.accessControl === 'view'}
+                      onChange={(v) => patchPref('allowClipboard', v, v ? '已开启远程剪贴板同步' : '已禁止远程剪贴板同步')}
+                    />
+                  }
+                />
+                <SettingRow
+                  title="允许远程文件传输"
+                  description="关闭后其他设备将无法向本机上传或拉取本地文件，进一步降低泄密风险"
+                  control={
+                    <Toggle
+                      checked={prefs.allowFileTransfer}
+                      disabled={saving || prefs.accessControl === 'view'}
+                      onChange={(v) => patchPref('allowFileTransfer', v, v ? '已允许远程文件传输' : '已禁止远程文件传输')}
+                    />
+                  }
+                />
+                <div className="border-b border-slate-100 py-4 dark:border-white/[0.06]">
+                  <div className="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">传入连接设备白名单（Allowlist）</div>
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    留空表示不限制；填写后仅允许列表中的设备 ID 远程连接本机（多个 ID 用逗号或空格分隔）
+                  </p>
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <input
+                      value={whitelistDraft}
+                      onChange={(e) => setWhitelistDraft(e.target.value)}
+                      placeholder="例如：123456789, 987654321（留空则允许所有授权设备）"
+                      className="h-9 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-[12px] text-slate-800 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={async () => {
+                        await patchPref(
+                          'allowedIds',
+                          whitelistDraft,
+                          whitelistDraft.trim() ? '传入设备白名单已生效' : '已清空设备白名单限制'
+                        );
+                      }}
+                      className="h-9 rounded-xl bg-blue-600 px-3.5 text-[12px] font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50 dark:bg-sky-500 dark:hover:bg-sky-400"
+                    >
+                      保存白名单
+                    </button>
+                  </div>
+                </div>
                 <SettingRow
                   title="无人值守固定访问密码"
                   description={

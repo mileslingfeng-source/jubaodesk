@@ -171,7 +171,7 @@ export function DownloadDrawer({
                 {done ? (
                   <motion.span initial={{ scale: 0.6 }} animate={{ scale: 1 }} className="inline-flex items-center gap-1.5">
                     <Check className="h-4 w-4 text-emerald-200" />
-                    已开始获取 v1.4.1 安装包
+                    已开始获取 v1.4.2 安装包
                   </motion.span>
                 ) : (
                   <>

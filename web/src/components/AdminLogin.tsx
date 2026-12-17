@@ -55,7 +55,7 @@ export function AdminLogin({ onSuccess, onBackHome }: Props) {
             </span>
             <div>
               <div className="text-lg font-extrabold tracking-tight">JubaoDesk Console</div>
-              <div className="text-xs text-blue-100">全局运营与安全审计总后台 · v1.4.1</div>
+              <div className="text-xs text-blue-100">全局运营与安全审计总后台 · v1.4.2</div>
             </div>
           </div>
 

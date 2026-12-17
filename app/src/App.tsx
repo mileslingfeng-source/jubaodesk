@@ -37,7 +37,7 @@ export default function App() {
   const [quickQuery, setQuickQuery] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.4.1');
+  const [appVersion, setAppVersion] = useState('1.4.2');
 
   useEffect(() => {
     window.jubaodesk

@@ -57,6 +57,9 @@ export interface AppPreferences {
   randomPasswordLength: 6 | 8 | 10;
   refreshPwdAfterSession: boolean;
   accessControl: 'full' | 'view' | 'confirm';
+  allowClipboard: boolean;
+  allowFileTransfer: boolean;
+  allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
   removeRemoteWallpaper: boolean;

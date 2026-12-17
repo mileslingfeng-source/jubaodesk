@@ -6,6 +6,7 @@ import net from 'node:net';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import { safeStorage } from 'electron';
 
 const execFileAsync = promisify(execFile);
 
@@ -50,6 +51,9 @@ export interface AppPreferences {
   randomPasswordLength: 6 | 8 | 10;
   refreshPwdAfterSession: boolean;
   accessControl: 'full' | 'view' | 'confirm';
+  allowClipboard: boolean;
+  allowFileTransfer: boolean;
+  allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
   removeRemoteWallpaper: boolean;
@@ -64,6 +68,9 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   randomPasswordLength: 8,
   refreshPwdAfterSession: false,
   accessControl: 'full',
+  allowClipboard: true,
+  allowFileTransfer: true,
+  allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
   removeRemoteWallpaper: false,
@@ -106,6 +113,41 @@ export function generateRandomPassword(length: 6 | 8 | 10 = 8): string {
   return out;
 }
 
+function protectSecret(plain?: string): string | undefined {
+  if (!plain) return plain;
+  if (plain.startsWith('dpapi:')) return plain;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return `dpapi:${safeStorage.encryptString(plain).toString('base64')}`;
+    }
+  } catch {
+    // fallback if encryption unavailable before ready
+  }
+  return plain;
+}
+
+function unprotectSecret(stored?: string): string {
+  if (!stored) return '';
+  if (!stored.startsWith('dpapi:')) return stored;
+  try {
+    if (safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(Buffer.from(stored.slice(6), 'base64'));
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export function sanitizeWhitelist(raw: string): string {
+  return String(raw || '')
+    .split(/[\s,，;；]+/)
+    .map((s) => s.replace(/\D/g, ''))
+    .filter((s) => s.length >= 6)
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .join(',');
+}
+
 export function getPreferences(store?: PersistedStore): AppPreferences {
   const s = store || loadStore();
   const p = s.preferences || {};
@@ -114,6 +156,9 @@ export function getPreferences(store?: PersistedStore): AppPreferences {
     randomPasswordLength: p.randomPasswordLength === 6 || p.randomPasswordLength === 10 ? p.randomPasswordLength : 8,
     refreshPwdAfterSession: Boolean(p.refreshPwdAfterSession),
     accessControl: p.accessControl === 'view' || p.accessControl === 'confirm' ? p.accessControl : 'full',
+    allowClipboard: typeof p.allowClipboard === 'boolean' ? p.allowClipboard : true,
+    allowFileTransfer: typeof p.allowFileTransfer === 'boolean' ? p.allowFileTransfer : true,
+    allowedIds: sanitizeWhitelist(String(p.allowedIds || '')),
     directLanAccess: Boolean(p.directLanAccess),
     displayQuality: p.displayQuality === 'best' || p.displayQuality === 'speed' ? p.displayQuality : 'auto',
     removeRemoteWallpaper: Boolean(p.removeRemoteWallpaper),
@@ -133,16 +178,18 @@ export function loadStore(): PersistedStore {
       return {
         tempPassword: parsed.tempPassword || generateRandomPassword(len),
         quickAccessEnabled: Boolean(parsed.quickAccessEnabled),
-        fixedPassword: parsed.fixedPassword || '',
+        fixedPassword: unprotectSecret(parsed.fixedPassword),
         history: Array.isArray(parsed.history) ? parsed.history : [],
-        localDevices: Array.isArray(parsed.localDevices) ? parsed.localDevices : [],
+        localDevices: Array.isArray(parsed.localDevices)
+          ? parsed.localDevices.map((d) => ({ ...d, quickPassword: unprotectSecret(d.quickPassword) }))
+          : [],
         localGroups: Array.isArray(parsed.localGroups) && parsed.localGroups.length > 0 ? parsed.localGroups : ['我的电脑', '办公设备'],
         preferences: { ...DEFAULT_PREFERENCES, ...(parsed.preferences || {}) },
-        authToken: parsed.authToken,
+        authToken: unprotectSecret(parsed.authToken) || undefined,
         authUser: parsed.authUser,
       };
     } catch {
-      // ignore
+      // ignore corrupted store
     }
   }
   const initial: PersistedStore = {
@@ -159,7 +206,19 @@ export function loadStore(): PersistedStore {
 }
 
 export function saveStore(store: PersistedStore): void {
-  fs.writeFileSync(getStorePath(), JSON.stringify(store, null, 2), 'utf-8');
+  const target = getStorePath();
+  const encrypted: PersistedStore = {
+    ...store,
+    fixedPassword: protectSecret(store.fixedPassword) || '',
+    authToken: protectSecret(store.authToken),
+    localDevices: (store.localDevices || []).map((d) => ({
+      ...d,
+      quickPassword: protectSecret(d.quickPassword) || '',
+    })),
+  };
+  const tmp = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(encrypted, null, 2), 'utf-8');
+  fs.renameSync(tmp, target);
 }
 
 export function findEngineExe(): string | null {
@@ -195,8 +254,9 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     `direct-server = '${prefs.directLanAccess ? 'Y' : 'N'}'`,
     `image-quality = '${quality}'`,
     `enable-keyboard = '${viewOnly ? 'N' : 'Y'}'`,
-    `enable-clipboard = '${viewOnly ? 'N' : 'Y'}'`,
-    `enable-file-transfer = '${viewOnly ? 'N' : 'Y'}'`,
+    `enable-clipboard = '${!viewOnly && prefs.allowClipboard ? 'Y' : 'N'}'`,
+    `enable-file-transfer = '${!viewOnly && prefs.allowFileTransfer ? 'Y' : 'N'}'`,
+    ...(prefs.allowedIds ? [`whitelist = '${prefs.allowedIds}'`] : []),
     `enable-audio = '${prefs.enableAudio ? 'Y' : 'N'}'`,
     `remove-wallpaper = '${prefs.removeRemoteWallpaper ? 'Y' : 'N'}'`,
     `show-remote-cursor = '${prefs.showRemoteCursor ? 'Y' : 'N'}'`,
@@ -358,7 +418,7 @@ export function launchRemoteSession(
     backendFetch('/api/v1/sessions', {
       method: 'POST',
       token: store.authToken,
-      body: { targetDeviceId: cleanId, targetName: alias || '', mode },
+      body: { sourceDeviceId: cleanLocal, targetDeviceId: cleanId, targetName: alias || '', mode },
     }).catch(() => {});
 
     return { ok: true };
@@ -384,7 +444,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.4.1 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.4.2 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

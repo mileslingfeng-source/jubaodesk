@@ -1,6 +1,6 @@
 {
   "name": "jubaodesk-desktop",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "JubaoDesk Pro Remote Control Desktop Client",
   "main": "dist-electron/main.cjs",
   "type": "module",
