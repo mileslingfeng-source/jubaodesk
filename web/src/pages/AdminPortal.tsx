@@ -20,12 +20,16 @@ import {
   MoreHorizontal,
   Copy,
   Bug,
+  TrendingUp,
+  Wifi,
+  ShieldCheck,
 } from 'lucide-react';
 import { AdminLogin } from '../components/AdminLogin';
 import { AdminPagination, type AdminPaginationMeta } from '../components/AdminPagination';
+import { GrowthAnalyticsPanel, TrafficMonitorPanel, SecurityCenterPanel } from '../components/AdminAnalyticsPanels';
 import { TiltSpotlightCard, RollingCounter } from '../components/MotionKit';
 
-type AdminTab = 'overview' | 'users' | 'devices' | 'logs' | 'ai_issues' | 'database';
+type AdminTab = 'overview' | 'growth' | 'traffic' | 'security' | 'users' | 'devices' | 'logs' | 'ai_issues' | 'database';
 
 interface AiIssueRow {
   fingerprint: string;
@@ -100,8 +104,18 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
       onlineDevices: number;
       totalLogins: number;
       totalSessions: number;
+      todaySessions?: number;
+      totalVisits?: number;
+      todayVisits?: number;
+      todayUniqueVisitors?: number;
+      totalDownloads?: number;
+      todayDownloads?: number;
+      totalInstalls?: number;
+      todayInstalls?: number;
+      todaySecurityBlocks?: number;
       dbSizeBytes: number;
     };
+    dailyTrend?: { date: string; pv: number; uv: number; downloads: number; installs: number; sessions: number }[];
     countryStats: { country: string; count: number }[];
   } | null>(null);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
@@ -220,7 +234,10 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
   }
 
   const navs: { key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { key: 'overview', label: '全局数据看板', icon: LayoutDashboard },
+    { key: 'overview', label: '全局数据大盘', icon: LayoutDashboard },
+    { key: 'growth', label: '访问 / 下载 / 装机', icon: TrendingUp },
+    { key: 'traffic', label: '服务器与用户流量', icon: Wifi },
+    { key: 'security', label: '安全防护中心', icon: ShieldCheck },
     { key: 'users', label: '用户与地理管理', icon: Users },
     { key: 'devices', label: '全局设备资产', icon: Monitor },
     { key: 'logs', label: 'IP / 登录审计', icon: ShieldAlert },
@@ -320,10 +337,10 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
           <div className="space-y-7">
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
               {[
-                { label: '注册用户总数', num: overview.kpi.totalUsers, suffix: '', sub: `活跃账号 ${overview.kpi.activeUsers}`, icon: Users, color: 'bg-blue-50 text-blue-600' },
-                { label: '托管设备总数', num: overview.kpi.totalDevices, suffix: '', sub: `当前在线 ${overview.kpi.onlineDevices}`, icon: Monitor, color: 'bg-sky-50 text-sky-600' },
-                { label: '累计登录审计', num: overview.kpi.totalLogins, suffix: '', sub: '完整记录 IP / 国家 / 设备', icon: Activity, color: 'bg-emerald-50 text-emerald-600' },
-                { label: '数据库存储占用', num: Math.max(1, Math.round(overview.kpi.dbSizeBytes / 1024)), suffix: ' KB', sub: `远程会话日志 ${overview.kpi.totalSessions} 条`, icon: HardDrive, color: 'bg-indigo-50 text-indigo-600' },
+                { label: '今日 / 累计访问量 (PV)', num: overview.kpi.todayVisits || 0, suffix: '', sub: `今日 UV ${overview.kpi.todayUniqueVisitors || 0} · 累计 ${overview.kpi.totalVisits || 0}`, icon: Globe, color: 'bg-blue-50 text-blue-600' },
+                { label: '安装包总下载量', num: overview.kpi.totalDownloads || 0, suffix: '', sub: `今日新增下载 ${overview.kpi.todayDownloads || 0}`, icon: Download, color: 'bg-sky-50 text-sky-600' },
+                { label: '客户端总装机量', num: overview.kpi.totalInstalls || 0, suffix: '', sub: `今日新增装机 ${overview.kpi.todayInstalls || 0} · 在线 ${overview.kpi.onlineDevices}`, icon: Monitor, color: 'bg-emerald-50 text-emerald-600' },
+                { label: '远程控制总次数', num: overview.kpi.totalSessions || 0, suffix: '', sub: `今日远程 ${overview.kpi.todaySessions || 0} 次 · 注册用户 ${overview.kpi.totalUsers}`, icon: Activity, color: 'bg-indigo-50 text-indigo-600' },
               ].map((c) => {
                 const Icon = c.icon;
                 return (
@@ -342,6 +359,35 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
                 );
               })}
             </div>
+
+            {overview.dailyTrend && overview.dailyTrend.length > 0 && (
+              <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                    <TrendingUp className="h-4.5 w-4.5 text-blue-600" />
+                    近 14 天增长趋势（访问量 PV / 装机 / 远程次数）
+                  </div>
+                  <span className="text-xs font-medium text-slate-500">
+                    今日安全拦截 {overview.kpi.todaySecurityBlocks || 0} 次 · SQLite {Math.max(1, Math.round(overview.kpi.dbSizeBytes / 1024))} KB
+                  </span>
+                </div>
+                <div className="mt-5 grid grid-cols-7 gap-2 sm:grid-cols-14">
+                  {(() => {
+                    const maxVal = Math.max(1, ...overview.dailyTrend.map((d) => Math.max(d.pv, d.downloads, d.installs, d.sessions)));
+                    return overview.dailyTrend.map((d) => (
+                      <div key={d.date} className="flex flex-col items-center gap-1.5" title={`${d.date} | PV:${d.pv} UV:${d.uv} 下载:${d.downloads} 装机:${d.installs} 远程:${d.sessions}`}>
+                        <div className="flex h-24 w-full items-end justify-center gap-0.5 rounded-lg bg-slate-50 p-1">
+                          <div className="w-1.5 rounded-t bg-blue-500" style={{ height: `${Math.max(6, (d.pv / maxVal) * 100)}%` }} />
+                          <div className="w-1.5 rounded-t bg-emerald-500" style={{ height: `${Math.max(6, (d.installs / maxVal) * 100)}%` }} />
+                          <div className="w-1.5 rounded-t bg-indigo-500" style={{ height: `${Math.max(6, (d.sessions / maxVal) * 100)}%` }} />
+                        </div>
+                        <span className="font-mono text-[10px] text-slate-400">{d.date.slice(5)}</span>
+                      </div>
+                    ));
+                  })()}
+                </div>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
               <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs xl:col-span-7">
@@ -392,6 +438,15 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             </div>
           </div>
         )}
+
+        {/* GROWTH & VISITOR TRACKING DATA CENTER */}
+        {tab === 'growth' && <GrowthAnalyticsPanel api={api} />}
+
+        {/* SERVER & USER TRAFFIC MONITOR */}
+        {tab === 'traffic' && <TrafficMonitorPanel api={api} />}
+
+        {/* SECURITY SHIELD CENTER */}
+        {tab === 'security' && <SecurityCenterPanel api={api} />}
 
         {/* USERS */}
         {tab === 'users' && (

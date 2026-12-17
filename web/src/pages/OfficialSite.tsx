@@ -20,6 +20,23 @@ export function OfficialSite() {
 
   useEffect(() => {
     const t = setTimeout(() => setStatsLoading(false), 550);
+    // Silent visitor analytics beacon (PV/UV, IP, GeoIP, Device)
+    try {
+      let vid = localStorage.getItem('jb_vid');
+      if (!vid) {
+        vid = 'v_' + Math.random().toString(36).slice(2, 12);
+        localStorage.setItem('jb_vid', vid);
+      }
+      fetch('/api/v1/analytics/visit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          visitorId: vid,
+          path: window.location.pathname || '/',
+          referrer: document.referrer || '',
+        }),
+      }).catch(() => {});
+    } catch {}
     return () => clearTimeout(t);
   }, []);
 
@@ -184,6 +201,16 @@ export function OfficialSite() {
         onClose={() => setDrawerOpen(false)}
         onRemove={(id) => setBag((prev) => prev.filter((i) => i.id !== id))}
         onDownloadAll={() => {
+          fetch('/api/v1/analytics/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: '1.2.2',
+              fileName: 'JubaoDesk-Setup-1.2.2-x64.exe',
+              bytesSize: 139690000,
+              referrer: document.referrer || '',
+            }),
+          }).catch(() => {});
           const a = document.createElement('a');
           a.href = '/download/JubaoDesk-Setup-1.2.2-x64.exe';
           a.download = 'JubaoDesk-Setup-1.2.2-x64.exe';

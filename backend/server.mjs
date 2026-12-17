@@ -28,9 +28,31 @@ import {
   getAiTrace,
   pruneOldTelemetry,
 } from './telemetry-db.mjs';
+import {
+  initAnalyticsSchema,
+  todayStr,
+  recordWebVisit,
+  recordDownloadEvent,
+  recordInstallHeartbeat,
+  recordUserTraffic,
+  recordSecurityEvent,
+  getSecuritySettings,
+  updateSecuritySetting,
+  readHostNetworkStats,
+  collectServerTrafficSample,
+  getDailyGrowthStats,
+} from './analytics-db.mjs';
 import fs from 'node:fs';
+import os from 'node:os';
 
 initTelemetrySchema(db);
+initAnalyticsSchema(db);
+
+// Collect server host NIC traffic every 60s
+collectServerTrafficSample(db);
+setInterval(() => {
+  collectServerTrafficSample(db);
+}, 60_000).unref();
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
@@ -111,7 +133,8 @@ function refreshStaleDevicesOffline() {
 }
 
 function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
+  const cfIp = req.headers['cf-connecting-ip'];
+  const fwd = cfIp || req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
   let ip = Array.isArray(fwd) ? fwd[0] : (fwd || req.socket.remoteAddress || '127.0.0.1');
   ip = String(ip).split(',')[0].trim().replace(/^::ffff:/, '');
   if (ip === '::1') ip = '127.0.0.1';
@@ -259,6 +282,18 @@ const server = http.createServer(async (req, res) => {
     try {
       const durationMs = Date.now() - reqStart;
       if (p === '/api/v1/telemetry/ingest') return;
+      const clientIp = getClientIp(req);
+      const reqLen = Number(req.headers['content-length'] || 0);
+      const resLen = Number(res.getHeader('content-length') || 512);
+      if (p.startsWith('/api/v1/') && !p.startsWith('/api/v1/admin/')) {
+        recordUserTraffic(db, {
+          subjectKey: `ip:${clientIp}`,
+          ip: clientIp,
+          country: String(req.headers['cf-ipcountry'] || '未知'),
+          apiRequests: 1,
+          apiBytes: reqLen + resLen,
+        });
+      }
       if (res.statusCode >= 500 || durationMs > 3000) {
         telemetry.captureEvent({
           level: res.statusCode >= 500 ? 'ERROR' : 'WARN',
@@ -273,7 +308,7 @@ const server = http.createServer(async (req, res) => {
             http_path: p,
             http_status: res.statusCode,
             duration_ms: durationMs,
-            client_ip: getClientIp(req),
+            client_ip: clientIp,
           },
         });
       }
@@ -283,6 +318,38 @@ const server = http.createServer(async (req, res) => {
   });
 
   try {
+    // ============ PUBLIC ANALYTICS (PV/UV, DOWNLOADS) ============
+    if (method === 'POST' && p === '/api/v1/analytics/visit') {
+      const body = await readBody(req);
+      const ip = getClientIp(req);
+      const geo = await lookupGeoIp(ip);
+      recordWebVisit(db, {
+        visitorId: body.visitorId || ip,
+        ip,
+        geo,
+        path: body.path || '/',
+        referrer: body.referrer || req.headers.referer || '',
+        userAgent: req.headers['user-agent'] || '',
+      });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'POST' && p === '/api/v1/analytics/download') {
+      const body = await readBody(req);
+      const ip = getClientIp(req);
+      const geo = await lookupGeoIp(ip);
+      recordDownloadEvent(db, {
+        version: body.version || '1.2.2',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.2.2-x64.exe',
+        bytesSize: body.bytesSize || 139690000,
+        ip,
+        geo,
+        userAgent: req.headers['user-agent'] || '',
+        referrer: body.referrer || req.headers.referer || '',
+      });
+      return sendJson(res, 200, { ok: true });
+    }
+
     // ============ TELEMETRY INGEST & AI DIAGNOSTIC READ-ONLY APIs ============
     if (method === 'POST' && p === '/api/v1/telemetry/ingest') {
       const body = await readBody(req);
@@ -518,6 +585,16 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const loginRl = checkLoginRateLimit(ip, account);
       if (loginRl.limited) {
+        recordSecurityEvent(db, {
+          eventType: 'BRUTE_FORCE_LOCKOUT',
+          severity: 'high',
+          ip,
+          country: String(req.headers['cf-ipcountry'] || '未知'),
+          path: p,
+          userAgent: req.headers['user-agent'] || '',
+          action: 'rate_limited',
+          detail: `Account login lockout triggered for ${account || 'unknown'}`,
+        });
         return sendJson(res, 429, {
           code: 'LOGIN_RATE_LIMITED',
           message: `登录失败次数过多，请 ${Math.ceil(loginRl.retryAfter / 60)} 分钟后再试`,
@@ -757,6 +834,16 @@ const server = http.createServer(async (req, res) => {
       const now = new Date().toISOString();
       const hostname = String(body.hostname || '').trim();
       const osName = String(body.osName || '').trim();
+      const ip = getClientIp(req);
+      const geo = await lookupGeoIp(ip);
+      recordInstallHeartbeat(db, {
+        deviceId: remoteId,
+        hostname,
+        osName: osName || 'Windows',
+        appVersion: String(body.version || '1.2.2'),
+        ip,
+        geo,
+      });
       db.prepare(
         `UPDATE devices
          SET is_online = 1,
@@ -910,6 +997,7 @@ const server = http.createServer(async (req, res) => {
       const user = getAuthUser(req);
       const body = await readBody(req);
       const now = new Date().toISOString();
+      const ip = getClientIp(req);
       db.prepare(
         `INSERT INTO session_logs (user_id, source_device_id, target_device_id, target_name, mode, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`
@@ -921,6 +1009,13 @@ const server = http.createServer(async (req, res) => {
         String(body.mode || 'desktop'),
         now
       );
+      recordUserTraffic(db, {
+        subjectKey: user ? `user:${user.id}` : `ip:${ip}`,
+        username: user?.username || '匿名终端',
+        ip,
+        country: String(req.headers['cf-ipcountry'] || '未知'),
+        remoteSessions: 1,
+      });
       return sendJson(res, 201, { ok: true });
     }
 
@@ -933,16 +1028,42 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'GET' && p === '/api/v1/admin/overview') {
         refreshStaleDevicesOffline();
+        const today = todayStr();
         const totalUsers = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
         const activeUsers = db.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'active'").get().c;
         const totalDevices = db.prepare('SELECT COUNT(*) as c FROM devices').get().c;
         const onlineDevices = db.prepare('SELECT COUNT(*) as c FROM devices WHERE is_online = 1').get().c;
         const totalLogins = db.prepare('SELECT COUNT(*) as c FROM login_logs').get().c;
         const totalSessions = db.prepare('SELECT COUNT(*) as c FROM session_logs').get().c;
+        const todaySessions = db
+          .prepare('SELECT COUNT(*) as c FROM session_logs WHERE substr(created_at, 1, 10) = ?')
+          .get(today).c;
+        const totalVisits = db.prepare('SELECT COUNT(*) as c FROM web_visits').get().c;
+        const todayVisits = db.prepare('SELECT COUNT(*) as c FROM web_visits WHERE date_str = ?').get(today).c;
+        const todayUniqueVisitors = db
+          .prepare('SELECT COUNT(DISTINCT ip) as c FROM web_visits WHERE date_str = ?')
+          .get(today).c;
+        const totalDownloads = db.prepare('SELECT COUNT(*) as c FROM download_events').get().c;
+        const todayDownloads = db.prepare('SELECT COUNT(*) as c FROM download_events WHERE date_str = ?').get(today).c;
+        const totalInstalls = db.prepare('SELECT COUNT(*) as c FROM install_activations').get().c;
+        const todayInstalls = db
+          .prepare('SELECT COUNT(*) as c FROM install_activations WHERE first_seen_date = ?')
+          .get(today).c;
+        const todaySecurityBlocks = db
+          .prepare('SELECT COUNT(*) as c FROM security_events WHERE date_str = ?')
+          .get(today).c;
         const countryStats = db
-          .prepare('SELECT country, COUNT(*) as count FROM login_logs GROUP BY country ORDER BY count DESC LIMIT 8')
+          .prepare(
+            `SELECT country, COUNT(*) as count FROM (
+               SELECT country FROM web_visits
+               UNION ALL
+               SELECT country FROM login_logs
+             ) GROUP BY country ORDER BY count DESC LIMIT 8`
+          )
           .all();
         const dbSizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
+        const latestTraffic = db.prepare('SELECT * FROM traffic_samples ORDER BY id DESC LIMIT 1').get() || null;
+        const dailyTrend = getDailyGrowthStats(db, 14);
         return sendJson(res, 200, {
           kpi: {
             totalUsers,
@@ -951,10 +1072,148 @@ const server = http.createServer(async (req, res) => {
             onlineDevices,
             totalLogins,
             totalSessions,
+            todaySessions,
+            totalVisits,
+            todayVisits,
+            todayUniqueVisitors,
+            totalDownloads,
+            todayDownloads,
+            totalInstalls,
+            todayInstalls,
+            todaySecurityBlocks,
             dbSizeBytes,
           },
+          latestTraffic,
+          dailyTrend,
           countryStats,
         });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/analytics/visits') {
+        const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+        const dateFilter = (url.searchParams.get('date') || '').trim();
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+
+        let where = 'WHERE 1=1';
+        const params = [];
+        if (dateFilter) {
+          where += ' AND date_str = ?';
+          params.push(dateFilter);
+        }
+        if (q) {
+          where +=
+            ' AND (ip LIKE ? OR LOWER(country) LIKE ? OR LOWER(city) LIKE ? OR LOWER(os_name) LIKE ? OR LOWER(path) LIKE ?)';
+          const like = `%${q}%`;
+          params.push(like, like, like, like, like);
+        }
+        const total = db.prepare(`SELECT COUNT(*) as c FROM web_visits ${where}`).get(...params).c;
+        const rows = db
+          .prepare(`SELECT * FROM web_visits ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+          .all(...params, pageSize, offset);
+        return sendJson(res, 200, {
+          visits: rows,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/analytics/downloads') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+        const total = db.prepare('SELECT COUNT(*) as c FROM download_events').get().c;
+        const rows = db
+          .prepare('SELECT * FROM download_events ORDER BY id DESC LIMIT ? OFFSET ?')
+          .all(pageSize, offset);
+        return sendJson(res, 200, {
+          downloads: rows,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/analytics/installs') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+        const total = db.prepare('SELECT COUNT(*) as c FROM install_activations').get().c;
+        const rows = db
+          .prepare('SELECT * FROM install_activations ORDER BY last_seen_at DESC LIMIT ? OFFSET ?')
+          .all(pageSize, offset);
+        return sendJson(res, 200, {
+          installs: rows,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/traffic/overview') {
+        const today = todayStr();
+        const hostNet = readHostNetworkStats();
+        const totalMem = os.totalmem() || 1;
+        const freeMem = os.freemem() || 0;
+        const samples = db
+          .prepare('SELECT * FROM traffic_samples ORDER BY id DESC LIMIT 60')
+          .all()
+          .reverse();
+        const todayAgg = db
+          .prepare('SELECT COALESCE(SUM(rx_delta), 0) as rx, COALESCE(SUM(tx_delta), 0) as tx FROM traffic_samples WHERE date_str = ?')
+          .get(today);
+        const topUsers = db
+          .prepare(
+            `SELECT subject_key, username, ip, country,
+                    SUM(api_requests) as api_requests,
+                    SUM(api_bytes) as api_bytes,
+                    SUM(remote_sessions) as remote_sessions,
+                    SUM(download_bytes) as download_bytes,
+                    MAX(updated_at) as last_active
+             FROM user_traffic_stats
+             GROUP BY subject_key
+             ORDER BY (SUM(download_bytes) + SUM(api_bytes) + SUM(remote_sessions) * 1048576) DESC
+             LIMIT 30`
+          )
+          .all();
+        return sendJson(res, 200, {
+          host: {
+            iface: hostNet?.iface || 'eth0',
+            totalRxBytes: hostNet?.rxBytes || 0,
+            totalTxBytes: hostNet?.txBytes || 0,
+            todayRxBytes: todayAgg.rx || 0,
+            todayTxBytes: todayAgg.tx || 0,
+            cpuCores: os.cpus().length,
+            cpuLoad: Number((os.loadavg()[0] || 0).toFixed(2)),
+            memTotalBytes: totalMem,
+            memUsedBytes: totalMem - freeMem,
+            memUsedPct: Number((((totalMem - freeMem) / totalMem) * 100).toFixed(1)),
+            uptimeSeconds: Math.floor(os.uptime()),
+          },
+          samples,
+          topUsers,
+        });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/security/events') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const offset = (page - 1) * pageSize;
+        const total = db.prepare('SELECT COUNT(*) as c FROM security_events').get().c;
+        const rows = db
+          .prepare('SELECT * FROM security_events ORDER BY id DESC LIMIT ? OFFSET ?')
+          .all(pageSize, offset);
+        const settings = getSecuritySettings(db);
+        return sendJson(res, 200, {
+          events: rows,
+          settings,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'PUT' && p === '/api/v1/admin/security/settings') {
+        const body = await readBody(req);
+        const allowedKeys = ['block_cn_ip', 'anti_red_bot_shield', 'cc_rate_limit', 'ip_whitelist'];
+        for (const k of allowedKeys) {
+          if (body[k] !== undefined) updateSecuritySetting(db, k, body[k]);
+        }
+        return sendJson(res, 200, { ok: true, settings: getSecuritySettings(db) });
       }
 
       if (method === 'GET' && p === '/api/v1/admin/users') {
@@ -1110,7 +1369,24 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'GET' && /^\/api\/v1\/admin\/db\/table\/[a-z_]+$/.test(p)) {
         const table = p.split('/').pop();
-        const allowed = ['users', 'device_groups', 'devices', 'login_logs', 'session_logs', 'password_resets', 'email_verifications', 'telemetry_issues', 'telemetry_events'];
+        const allowed = [
+          'users',
+          'device_groups',
+          'devices',
+          'login_logs',
+          'session_logs',
+          'password_resets',
+          'email_verifications',
+          'telemetry_issues',
+          'telemetry_events',
+          'web_visits',
+          'download_events',
+          'install_activations',
+          'traffic_samples',
+          'user_traffic_stats',
+          'security_events',
+          'security_settings',
+        ];
         if (!allowed.includes(table)) return sendJson(res, 400, { message: '无效数据表' });
         const rows = db.prepare(`SELECT * FROM "${table}" ORDER BY id DESC LIMIT 100`).all();
         // Mask secrets in DB inspector
