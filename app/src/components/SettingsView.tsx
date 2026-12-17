@@ -35,12 +35,17 @@ const DEFAULT_PREFS: AppPreferences = {
   closeToTray: true,
   randomPasswordLength: 8,
   refreshPwdAfterSession: false,
+  lockAfterSessionEnd: false,
   accessControl: 'full',
   allowClipboard: true,
   allowFileTransfer: true,
   allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
+  fpsLimit: 60,
+  codecPreference: 'vp9',
+  proxyMode: 'none',
+  proxyAddress: '',
   removeRemoteWallpaper: false,
   showRemoteCursor: true,
   enableAudio: true,
@@ -116,6 +121,7 @@ export function SettingsView({
   const [section, setSection] = useState<SettingsSection>('general');
   const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFS);
   const [whitelistDraft, setWhitelistDraft] = useState('');
+  const [proxyDraft, setProxyDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -125,6 +131,7 @@ export function SettingsView({
         if (res.preferences) {
           setPrefs(res.preferences);
           setWhitelistDraft(res.preferences.allowedIds || '');
+          setProxyDraft(res.preferences.proxyAddress || '');
         }
       })
       .catch(() => {});
@@ -308,6 +315,32 @@ export function SettingsView({
                   }
                 />
                 <SettingRow
+                  title="会话结束后自动刷新随机密码"
+                  description="开启后，每次远程协助结束将自动生成全新随机密码，防止旧密码被重复使用"
+                  control={
+                    <Toggle
+                      checked={prefs.refreshPwdAfterSession}
+                      disabled={saving}
+                      onChange={(v) =>
+                        patchPref('refreshPwdAfterSession', v, v ? '已开启会话结束后自动刷新随机密码' : '已关闭会话后自动刷新密码')
+                      }
+                    />
+                  }
+                />
+                <SettingRow
+                  title="断开远程连接后自动锁定本机屏幕"
+                  description="无人值守远程操作结束后自动锁定 Windows 桌面，防止现场旁人接管电脑"
+                  control={
+                    <Toggle
+                      checked={prefs.lockAfterSessionEnd}
+                      disabled={saving}
+                      onChange={(v) =>
+                        patchPref('lockAfterSessionEnd', v, v ? '已开启断开连接后自动锁屏' : '已关闭断开后自动锁屏')
+                      }
+                    />
+                  }
+                />
+                <SettingRow
                   title="允许远程剪贴板同步"
                   description="关闭后可防止远程连接方读取或覆盖本机剪贴板中的敏感文本与代码"
                   control={
@@ -400,6 +433,44 @@ export function SettingsView({
                   }
                 />
                 <SettingRow
+                  title="远程画面帧率上限"
+                  description="按使用场景选择最高帧率：常规办公推荐 60 FPS，设计/高刷屏可选 120 FPS"
+                  control={
+                    <select
+                      value={prefs.fpsLimit}
+                      disabled={saving}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) as 30 | 60 | 120;
+                        patchPref('fpsLimit', v, `画面帧率上限已设为 ${v} FPS`);
+                      }}
+                      className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[12.5px] font-medium text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                    >
+                      <option value={30}>30 FPS（省流量）</option>
+                      <option value={60}>60 FPS（流畅推荐）</option>
+                      <option value={120}>120 FPS（高刷极速）</option>
+                    </select>
+                  }
+                />
+                <SettingRow
+                  title="视频编解码器偏好"
+                  description="VP9 兼顾画质与兼容性；AV1 压缩率更高；H.264 适合老旧硬件设备"
+                  control={
+                    <select
+                      value={prefs.codecPreference}
+                      disabled={saving}
+                      onChange={(e) => {
+                        const v = e.target.value as AppPreferences['codecPreference'];
+                        patchPref('codecPreference', v, `视频编解码器已切换为 ${v.toUpperCase()}`);
+                      }}
+                      className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[12.5px] font-medium text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                    >
+                      <option value="vp9">VP9（均衡推荐）</option>
+                      <option value="av1">AV1（高清低码率）</option>
+                      <option value="h264">H.264（通用兼容）</option>
+                    </select>
+                  }
+                />
+                <SettingRow
                   title="显示远程鼠标光标"
                   description="在控制端实时同步显示被控端鼠标指针位置"
                   control={
@@ -459,6 +530,48 @@ export function SettingsView({
                     />
                   }
                 />
+                <SettingRow
+                  title="网络代理模式"
+                  description="企业内网需通过代理出网时可配置 SOCKS5 代理服务器"
+                  control={
+                    <select
+                      value={prefs.proxyMode}
+                      disabled={saving}
+                      onChange={(e) => {
+                        const v = e.target.value as AppPreferences['proxyMode'];
+                        const label = v === 'none' ? '直接连接' : v === 'system' ? '跟随系统代理' : '自定义 SOCKS5';
+                        patchPref('proxyMode', v, `网络代理模式已切换为：${label}`);
+                      }}
+                      className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[12.5px] font-medium text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                    >
+                      <option value="none">直接连接（默认）</option>
+                      <option value="system">跟随系统代理</option>
+                      <option value="socks5">自定义 SOCKS5 代理</option>
+                    </select>
+                  }
+                />
+                {prefs.proxyMode === 'socks5' && (
+                  <div className="border-b border-slate-100 py-4 last:border-b-0 dark:border-white/[0.06]">
+                    <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">SOCKS5 代理地址</div>
+                    <p className="mt-0.5 text-[12px] text-slate-500 dark:text-slate-400">格式：host:port（例如 127.0.0.1:1080）</p>
+                    <div className="mt-2.5 flex items-center gap-2">
+                      <input
+                        value={proxyDraft}
+                        onChange={(e) => setProxyDraft(e.target.value)}
+                        placeholder="127.0.0.1:1080"
+                        className="h-9 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-[12px] text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => patchPref('proxyAddress', proxyDraft.trim(), 'SOCKS5 代理地址已保存')}
+                        className="h-9 rounded-xl bg-blue-600 px-3.5 text-[12px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50 dark:bg-sky-500 dark:hover:bg-sky-400"
+                      >
+                        保存代理
+                      </button>
+                    </div>
+                  </div>
+                )}
               </>
             )}
 

@@ -39,7 +39,7 @@ export function OfficialSite({
             className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-white/90 px-4 py-1.5 text-xs font-semibold text-blue-700 shadow-xs backdrop-blur-sm"
           >
             <Sparkles className="h-3.5 w-3.5 text-blue-600" />
-            <span>JubaoDesk v1.4.2 正式发布 · 全用户永久免费 · 零广告不限速</span>
+            <span>JubaoDesk v1.5.0 正式发布 · 全用户永久免费 · 零广告不限速</span>
           </motion.div>
 
           <motion.h1
@@ -75,7 +75,7 @@ export function OfficialSite({
               className="group rounded-2xl bg-gradient-to-r from-blue-600 to-sky-500 px-9 py-4 text-base font-bold text-white shadow-[0_14px_38px_rgba(37,99,235,0.34)] hover:from-blue-700 hover:to-sky-600"
             >
               <Download className="h-5 w-5" />
-              <span>免费下载 Windows v1.4.2</span>
+              <span>免费下载 Windows v1.5.0</span>
               <ArrowRight className="h-5 w-5 transition-transform duration-200 group-hover:translate-x-1" />
             </MagneticRippleButton>
 

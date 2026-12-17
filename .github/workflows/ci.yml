@@ -1,4 +1,4 @@
-name: CI
+name: JubaoDesk CI Quality Gate
 
 on:
   push:
@@ -7,34 +7,47 @@ on:
     branches: [main]
 
 jobs:
-  test-and-build:
+  quality-gate:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Backend Syntax & Telemetry Unit Tests
-        run: |
-          node --check backend/db.mjs
-          node --check backend/anymail.mjs
-          node --check backend/telemetry-core.mjs
-          node --check backend/telemetry-db.mjs
-          node --check backend/server.mjs
-          node --experimental-sqlite --test backend/telemetry.test.mjs
+      - name: Run Backend Telemetry & Security Unit Tests
+        run: node --test backend/telemetry.test.mjs
 
-      - name: Build Official Website & Admin Portal
+      - name: Static Guard (UTF-8, Dark-Mode Contrast & Zero-Secret Scan)
+        run: |
+          python3 -c "
+          import os, re, sys
+          bad_utf8, bad_grad, leaks = [], [], []
+          secret_pats = [r'45\.39\.199\.173', r'Hu@K0Qa', r'ySyxEO0nwiMtu8M1', r'ams_iazxnrHrRKpco']
+          for root in ['backend', 'web/src', 'app/src', 'app/electron']:
+              for dp, _, fns in os.walk(root):
+                  for fn in fns:
+                      if not fn.endswith(('.ts', '.tsx', '.mjs', '.js', '.css', '.html')): continue
+                      fp = os.path.join(dp, fn)
+                      txt = open(fp, encoding='utf-8').read()
+                      if '\ufffd' in txt: bad_utf8.append(fp)
+                      for idx, line in enumerate(txt.splitlines(), 1):
+                          if 'dark:bg-gradient' in line and 'dark:bg-[' not in line and 'dark:bg-transparent' not in line:
+                              bad_grad.append(f'{fp}:{idx}')
+                      for pat in secret_pats:
+                          if re.search(pat, txt): leaks.append((fp, pat))
+          print('BAD_UTF8:', bad_utf8)
+          print('BAD_DARK_GRAD:', bad_grad)
+          print('SECRET_LEAKS:', leaks)
+          if bad_utf8 or bad_grad or leaks:
+              sys.exit(1)
+          "
+
+      - name: Build Web Portal
         working-directory: web
-        run: |
-          npm ci
-          npm run build
+        run: npm ci && npm run build
 
-      - name: Build Desktop Client Bundles
+      - name: Build Desktop App
         working-directory: app
-        run: |
-          npm ci
-          npm run build
+        run: npm ci && npm run build

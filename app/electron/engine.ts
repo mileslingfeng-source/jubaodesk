@@ -33,6 +33,7 @@ export interface LocalDevice {
   remoteId: string;
   quickPassword?: string;
   hasQuickAccess: boolean;
+  isFavorite?: boolean;
   description?: string;
   osName?: string;
   isOnline: boolean;
@@ -50,12 +51,17 @@ export interface AppPreferences {
   closeToTray: boolean;
   randomPasswordLength: 6 | 8 | 10;
   refreshPwdAfterSession: boolean;
+  lockAfterSessionEnd: boolean;
   accessControl: 'full' | 'view' | 'confirm';
   allowClipboard: boolean;
   allowFileTransfer: boolean;
   allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
+  fpsLimit: 30 | 60 | 120;
+  codecPreference: 'vp9' | 'av1' | 'h264';
+  proxyMode: 'none' | 'system' | 'socks5';
+  proxyAddress: string;
   removeRemoteWallpaper: boolean;
   showRemoteCursor: boolean;
   enableAudio: boolean;
@@ -67,12 +73,17 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   closeToTray: true,
   randomPasswordLength: 8,
   refreshPwdAfterSession: false,
+  lockAfterSessionEnd: false,
   accessControl: 'full',
   allowClipboard: true,
   allowFileTransfer: true,
   allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
+  fpsLimit: 60,
+  codecPreference: 'vp9',
+  proxyMode: 'none',
+  proxyAddress: '',
   removeRemoteWallpaper: false,
   showRemoteCursor: true,
   enableAudio: true,
@@ -155,12 +166,17 @@ export function getPreferences(store?: PersistedStore): AppPreferences {
     closeToTray: typeof p.closeToTray === 'boolean' ? p.closeToTray : DEFAULT_PREFERENCES.closeToTray,
     randomPasswordLength: p.randomPasswordLength === 6 || p.randomPasswordLength === 10 ? p.randomPasswordLength : 8,
     refreshPwdAfterSession: Boolean(p.refreshPwdAfterSession),
+    lockAfterSessionEnd: Boolean(p.lockAfterSessionEnd),
     accessControl: p.accessControl === 'view' || p.accessControl === 'confirm' ? p.accessControl : 'full',
     allowClipboard: typeof p.allowClipboard === 'boolean' ? p.allowClipboard : true,
     allowFileTransfer: typeof p.allowFileTransfer === 'boolean' ? p.allowFileTransfer : true,
     allowedIds: sanitizeWhitelist(String(p.allowedIds || '')),
     directLanAccess: Boolean(p.directLanAccess),
     displayQuality: p.displayQuality === 'best' || p.displayQuality === 'speed' ? p.displayQuality : 'auto',
+    fpsLimit: p.fpsLimit === 30 || p.fpsLimit === 120 ? p.fpsLimit : 60,
+    codecPreference: p.codecPreference === 'av1' || p.codecPreference === 'h264' ? p.codecPreference : 'vp9',
+    proxyMode: p.proxyMode === 'system' || p.proxyMode === 'socks5' ? p.proxyMode : 'none',
+    proxyAddress: String(p.proxyAddress || '').trim().slice(0, 128),
     removeRemoteWallpaper: Boolean(p.removeRemoteWallpaper),
     showRemoteCursor: typeof p.showRemoteCursor === 'boolean' ? p.showRemoteCursor : true,
     enableAudio: typeof p.enableAudio === 'boolean' ? p.enableAudio : true,
@@ -253,16 +269,19 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     `approve-mode = '${approveMode}'`,
     `direct-server = '${prefs.directLanAccess ? 'Y' : 'N'}'`,
     `image-quality = '${quality}'`,
+    `custom-fps = '${prefs.fpsLimit}'`,
+    `lock-after-session-end = '${prefs.lockAfterSessionEnd ? 'Y' : 'N'}'`,
     `enable-keyboard = '${viewOnly ? 'N' : 'Y'}'`,
     `enable-clipboard = '${!viewOnly && prefs.allowClipboard ? 'Y' : 'N'}'`,
     `enable-file-transfer = '${!viewOnly && prefs.allowFileTransfer ? 'Y' : 'N'}'`,
     ...(prefs.allowedIds ? [`whitelist = '${prefs.allowedIds}'`] : []),
+    ...(prefs.proxyMode === 'socks5' && prefs.proxyAddress ? [`socks5-server = '${prefs.proxyAddress}'`] : []),
     `enable-audio = '${prefs.enableAudio ? 'Y' : 'N'}'`,
     `remove-wallpaper = '${prefs.removeRemoteWallpaper ? 'Y' : 'N'}'`,
     `show-remote-cursor = '${prefs.showRemoteCursor ? 'Y' : 'N'}'`,
     `use-texture-render = 'N'`,
     `enable-hwcodec = '${prefs.hardwareCodec ? 'Y' : 'N'}'`,
-    `codec-preference = 'vp9'`,
+    `codec-preference = '${prefs.codecPreference}'`,
     ``,
   ].join('\n');
 
@@ -369,7 +388,8 @@ export function launchRemoteSession(
   mode: 'desktop' | 'file' | 'view',
   password?: string,
   alias?: string,
-  localDeviceId?: string
+  localDeviceId?: string,
+  onSessionEnded?: () => void
 ): { ok: boolean; error?: string } {
   const exe = findEngineExe();
   if (!exe) return { ok: false, error: '未检测到本地远控核心，请重新安装程序' };
@@ -394,6 +414,15 @@ export function launchRemoteSession(
 
   try {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    if (onSessionEnded) {
+      child.once('exit', () => {
+        try {
+          onSessionEnded();
+        } catch {
+          // ignore
+        }
+      });
+    }
     child.unref();
 
     const store = loadStore();
@@ -444,7 +473,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.4.2 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.5.0 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

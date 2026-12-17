@@ -22,6 +22,9 @@ const api = {
   changePassword: (payload: { oldPassword: string; newPassword: string }) =>
     ipcRenderer.invoke('auth:change-password', payload),
   getMe: (opts?: { page?: number; pageSize?: number; status?: string }) => ipcRenderer.invoke('auth:me', opts),
+  listAuthSessions: () => ipcRenderer.invoke('auth:sessions'),
+  revokeAuthSession: (sessionId: number) => ipcRenderer.invoke('auth:revoke-session', sessionId),
+  listConnectionReports: (opts?: { page?: number; pageSize?: number }) => ipcRenderer.invoke('sessions:me', opts),
   logout: () => ipcRenderer.invoke('auth:logout'),
   listDevices: (opts?: { page?: number; pageSize?: number; q?: string; filter?: string; group?: string }) =>
     ipcRenderer.invoke('devices:list', opts),
@@ -35,8 +38,10 @@ const api = {
   }) => ipcRenderer.invoke('devices:add', payload),
   updateDevice: (
     id: number | string,
-    payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string }
+    payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string; isFavorite?: boolean }
   ) => ipcRenderer.invoke('devices:update', id, payload),
+  batchDevices: (payload: { action: 'delete' | 'move_group'; ids: Array<number | string>; groupId?: number | null; groupName?: string }) =>
+    ipcRenderer.invoke('devices:batch', payload),
   deleteDevice: (id: number | string) => ipcRenderer.invoke('devices:delete', id),
   addGroup: (name: string) => ipcRenderer.invoke('groups:add', name),
   renameGroup: (id: number, name: string, oldName?: string) => ipcRenderer.invoke('groups:rename', id, name, oldName),

@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.4.2',
-  buildSha: process.env.BUILD_SHA || 'prod-1.4.2',
+  version: '1.5.0',
+  buildSha: process.env.BUILD_SHA || 'prod-1.5.0',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -228,6 +228,31 @@ function isAiAuthorized(req) {
   return Boolean(admin && admin.role === 'admin');
 }
 
+function createSessionToken(user, meta = {}) {
+  const jti = crypto.randomUUID();
+  const now = new Date().toISOString();
+  try {
+    db.prepare(
+      `INSERT INTO user_sessions (user_id, jti, device_id, device_name, os_info, ip, country, city, revoked, last_active_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+    ).run(
+      user.id,
+      jti,
+      String(meta.deviceId || ''),
+      String(meta.deviceName || 'Windows PC'),
+      String(meta.osInfo || ''),
+      String(meta.ip || ''),
+      String(meta.country || '未知'),
+      String(meta.city || ''),
+      now,
+      now
+    );
+  } catch {
+    // non-fatal
+  }
+  return signToken({ uid: user.id, role: user.role, tv: Number(user.token_version || 1), jti });
+}
+
 function getAuthUser(req) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -237,6 +262,18 @@ function getAuthUser(req) {
   if (!user || user.status !== 'active') return null;
   if (decoded.tv !== undefined && Number(decoded.tv) !== Number(user.token_version || 1)) {
     return null;
+  }
+  if (decoded.jti) {
+    const sess = db.prepare('SELECT id, revoked FROM user_sessions WHERE jti = ? AND user_id = ?').get(decoded.jti, user.id);
+    if (sess && sess.revoked) return null;
+    if (sess) {
+      try {
+        db.prepare('UPDATE user_sessions SET last_active_at = ? WHERE id = ?').run(new Date().toISOString(), sess.id);
+      } catch {
+        // non-fatal
+      }
+    }
+    user._jti = decoded.jti;
   }
   return user;
 }
@@ -342,8 +379,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = await lookupGeoIp(ip);
       recordDownloadEvent(db, {
-        version: body.version || '1.4.2',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.4.2-x64.exe',
+        version: body.version || '1.5.0',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.5.0-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -398,14 +435,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.4.2', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.5.0', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.4.2',
-        minSupportedVersion: '1.4.2',
+        latestVersion: '1.5.0',
+        minSupportedVersion: '1.5.0',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -577,7 +614,14 @@ const server = http.createServer(async (req, res) => {
       );
 
       const user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
-      const token = signToken({ uid, role: user.role, tv: Number(user.token_version || 1) });
+      const token = createSessionToken(user, {
+        deviceId: body.deviceId,
+        deviceName: body.deviceName || 'Windows PC',
+        osInfo: body.osInfo,
+        ip,
+        country: geo.country,
+        city: geo.city,
+      });
       return sendJson(res, 201, { token, user: sanitizeUser(user) });
     }
 
@@ -665,7 +709,14 @@ const server = http.createServer(async (req, res) => {
       );
 
       const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
-      const token = signToken({ uid: user.id, role: user.role, tv: Number(updated.token_version || 1) });
+      const token = createSessionToken(updated, {
+        deviceId: body.deviceId,
+        deviceName: body.deviceName || updated.last_device_name || 'Windows PC',
+        osInfo: body.osInfo,
+        ip,
+        country: geo.country,
+        city: geo.city,
+      });
       return sendJson(res, 200, { token, user: sanitizeUser(updated) });
     }
 
@@ -777,8 +828,51 @@ const server = http.createServer(async (req, res) => {
       const { hash, salt } = hashPassword(nextPwd);
       const nextTv = Number(user.token_version || 1) + 1;
       db.prepare('UPDATE users SET password_hash = ?, salt = ?, token_version = ? WHERE id = ?').run(hash, salt, nextTv, user.id);
-      const nextToken = signToken({ uid: user.id, role: user.role, tv: nextTv });
+      db.prepare('UPDATE user_sessions SET revoked = 1 WHERE user_id = ?').run(user.id);
+      const refreshedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+      const nextToken = createSessionToken(refreshedUser, {
+        deviceName: refreshedUser.last_device_name || '当前设备',
+        ip: getClientIp(req),
+      });
       return sendJson(res, 200, { ok: true, token: nextToken, message: '登录密码已修改，其他设备会话已自动下线' });
+    }
+
+    if (method === 'GET' && p === '/api/v1/auth/sessions') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const rows = db
+        .prepare(
+          `SELECT id, jti, device_id, device_name, os_info, ip, country, city, last_active_at, created_at
+           FROM user_sessions
+           WHERE user_id = ? AND revoked = 0
+           ORDER BY last_active_at DESC
+           LIMIT 30`
+        )
+        .all(user.id);
+      return sendJson(res, 200, {
+        sessions: rows.map((r) => ({
+          id: r.id,
+          deviceId: r.device_id || '',
+          deviceName: r.device_name || '未知设备',
+          osInfo: r.os_info || '',
+          ip: r.ip || '',
+          country: r.country || '未知',
+          city: r.city || '',
+          lastActiveAt: r.last_active_at,
+          createdAt: r.created_at,
+          isCurrent: Boolean(user._jti && r.jti === user._jti),
+        })),
+      });
+    }
+
+    if (method === 'DELETE' && /^\/api\/v1\/auth\/sessions\/\d+$/.test(p)) {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const sid = Number(p.split('/').pop());
+      const target = db.prepare('SELECT id, jti FROM user_sessions WHERE id = ? AND user_id = ?').get(sid, user.id);
+      if (!target) return sendJson(res, 404, { code: 'NOT_FOUND', message: '会话不存在' });
+      db.prepare('UPDATE user_sessions SET revoked = 1 WHERE id = ? AND user_id = ?').run(sid, user.id);
+      return sendJson(res, 200, { ok: true, revokedSelf: Boolean(user._jti && target.jti === user._jti) });
     }
 
     // ============ GROUPS & DEVICES ============
@@ -843,7 +937,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.4.2'),
+        appVersion: String(body.version || '1.5.0'),
         ip,
         geo,
       });
@@ -893,7 +987,7 @@ const server = http.createServer(async (req, res) => {
            FROM devices d
            LEFT JOIN device_groups g ON d.group_id = g.id
            ${where}
-           ORDER BY d.is_online DESC, d.id DESC
+           ORDER BY d.is_favorite DESC, d.is_online DESC, d.id DESC
            LIMIT ? OFFSET ?`
         )
         .all(...params, pageSize, offset);
@@ -905,6 +999,7 @@ const server = http.createServer(async (req, res) => {
         remoteId: r.remote_id,
         quickPassword: decryptText(r.quick_password_enc),
         hasQuickAccess: Boolean(r.has_quick_access && r.quick_password_enc),
+        isFavorite: Boolean(r.is_favorite),
         description: r.description || '',
         osName: r.os_name || 'Windows',
         hostname: r.hostname || '',
@@ -1115,6 +1210,7 @@ const server = http.createServer(async (req, res) => {
       const name = String(body.name ?? existing.name).trim();
       const groupId = body.groupId !== undefined ? (body.groupId ? Number(body.groupId) : null) : existing.group_id;
       const desc = String(body.description ?? existing.description);
+      const isFavorite = body.isFavorite !== undefined ? (body.isFavorite ? 1 : 0) : Number(existing.is_favorite || 0);
       let encPwd = existing.quick_password_enc;
       let hasQuick = existing.has_quick_access;
       if (body.quickPassword !== undefined) {
@@ -1123,9 +1219,41 @@ const server = http.createServer(async (req, res) => {
         hasQuick = pwd ? 1 : 0;
       }
       db.prepare(
-        `UPDATE devices SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, description = ? WHERE id = ?`
-      ).run(name, groupId, encPwd, hasQuick, desc, id);
-      return sendJson(res, 200, { ok: true });
+        `UPDATE devices SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, is_favorite = ?, description = ? WHERE id = ? AND user_id = ?`
+      ).run(name, groupId, encPwd, hasQuick, isFavorite, desc, id, user.id);
+      return sendJson(res, 200, { ok: true, isFavorite: Boolean(isFavorite) });
+    }
+
+    if (method === 'POST' && p === '/api/v1/devices/batch') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      const action = String(body.action || '');
+      const ids = Array.isArray(body.ids)
+        ? body.ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0).slice(0, 100)
+        : [];
+      if (ids.length === 0) {
+        return sendJson(res, 400, { code: 'INVALID_IDS', message: '请先选择要操作的设备' });
+      }
+      const placeholders = ids.map(() => '?').join(',');
+      if (action === 'delete') {
+        const resDel = db
+          .prepare(`DELETE FROM devices WHERE user_id = ? AND id IN (${placeholders})`)
+          .run(user.id, ...ids);
+        return sendJson(res, 200, { ok: true, affected: Number(resDel.changes || 0), message: `已删除 ${resDel.changes || 0} 台设备` });
+      }
+      if (action === 'move_group') {
+        let groupId = body.groupId ? Number(body.groupId) : null;
+        if (!groupId && body.groupName) {
+          const g = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, String(body.groupName).trim());
+          if (g) groupId = g.id;
+        }
+        const resUpd = db
+          .prepare(`UPDATE devices SET group_id = ? WHERE user_id = ? AND id IN (${placeholders})`)
+          .run(groupId, user.id, ...ids);
+        return sendJson(res, 200, { ok: true, affected: Number(resUpd.changes || 0), message: `已移动 ${resUpd.changes || 0} 台设备至目标分组` });
+      }
+      return sendJson(res, 400, { code: 'UNSUPPORTED_ACTION', message: '不支持的批量操作类型' });
     }
 
     if (method === 'DELETE' && /^\/api\/v1\/devices\/\d+$/.test(p)) {

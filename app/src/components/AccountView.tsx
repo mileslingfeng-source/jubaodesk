@@ -9,9 +9,13 @@ import {
   Lock,
   CheckCircle2,
   RefreshCw,
+  Monitor,
+  PowerOff,
+  History,
 } from 'lucide-react';
 import { PaginationBar } from './PaginationBar';
-import type { AuthUser, LoginAuditRow, PaginationMeta } from '../types';
+import { formatDeviceId } from './RemoteView';
+import type { ActiveSessionRow, AuthUser, ConnectionReportRow, LoginAuditRow, PaginationMeta } from '../types';
 
 interface Props {
   user: AuthUser | null;
@@ -21,16 +25,21 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-type TopTab = 'profile' | 'audit';
-type AuditSubTab = 'all' | 'success' | 'failed';
+type TopTab = 'profile' | 'audit' | 'reports';
+type AuditSubTab = 'sessions' | 'all' | 'success' | 'failed';
 
 export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToast }: Props) {
   const [topTab, setTopTab] = useState<TopTab>('profile');
-  const [auditTab, setAuditTab] = useState<AuditSubTab>('all');
+  const [auditTab, setAuditTab] = useState<AuditSubTab>('sessions');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [logins, setLogins] = useState<LoginAuditRow[]>([]);
   const [pagination, setPagination] = useState<PaginationMeta>({ page: 1, pageSize: 10, total: 0, totalPages: 1 });
+  const [activeSessions, setActiveSessions] = useState<ActiveSessionRow[]>([]);
+  const [reports, setReports] = useState<ConnectionReportRow[]>([]);
+  const [reportPage, setReportPage] = useState(1);
+  const [reportPageSize, setReportPageSize] = useState(10);
+  const [reportPagination, setReportPagination] = useState<PaginationMeta>({ page: 1, pageSize: 10, total: 0, totalPages: 1 });
   const [loadingLogs, setLoadingLogs] = useState(false);
 
   // Change Password Modal (Fixed viewport-adaptive height, never permanently shown inline)
@@ -44,6 +53,16 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
   const loadAudit = useCallback(async () => {
     if (!user) return;
     setLoadingLogs(true);
+    if (auditTab === 'sessions') {
+      const res = await window.jubaodesk.listAuthSessions();
+      setLoadingLogs(false);
+      if (res.unauthorized) {
+        onUnauthorized();
+        return;
+      }
+      if (res.ok) setActiveSessions(res.sessions);
+      return;
+    }
     const res = await window.jubaodesk.getMe({ page, pageSize, status: auditTab });
     setLoadingLogs(false);
     if (res.unauthorized) {
@@ -56,11 +75,40 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
     }
   }, [user, page, pageSize, auditTab, onUnauthorized]);
 
-  useEffect(() => {
-    if (user && topTab === 'audit') {
-      loadAudit();
+  const loadReports = useCallback(async () => {
+    if (!user) return;
+    setLoadingLogs(true);
+    const res = await window.jubaodesk.listConnectionReports({ page: reportPage, pageSize: reportPageSize });
+    setLoadingLogs(false);
+    if (res.unauthorized) {
+      onUnauthorized();
+      return;
     }
-  }, [user, topTab, loadAudit]);
+    if (res.ok) {
+      setReports(res.sessions);
+      setReportPagination(res.pagination);
+    }
+  }, [user, reportPage, reportPageSize, onUnauthorized]);
+
+  useEffect(() => {
+    if (user && topTab === 'audit') loadAudit();
+    if (user && topTab === 'reports') loadReports();
+  }, [user, topTab, loadAudit, loadReports]);
+
+  const handleRevokeSession = async (s: ActiveSessionRow) => {
+    const res = await window.jubaodesk.revokeAuthSession(s.id);
+    if (res.unauthorized) {
+      onUnauthorized();
+      return;
+    }
+    if (res.ok) {
+      onToast(res.revokedSelf ? '当前会话已下线，请重新登录' : `已将设备「${s.deviceName}」强制下线`);
+      if (res.revokedSelf) onUnauthorized();
+      else await loadAudit();
+    } else {
+      onToast(res.message || '下线失败');
+    }
+  };
 
   const handleChangePwd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -119,20 +167,23 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
         <div className="flex items-center gap-2">
           {[
             { k: 'profile', l: '账户概览与安全' },
-            { k: 'audit', l: '登录安全审计' },
+            { k: 'audit', l: '活动登录与审计' },
+            { k: 'reports', l: '连接报告' },
           ].map((t) => (
             <button
               key={t.k}
               onClick={() => setTopTab(t.k as TopTab)}
               className={`relative rounded-xl px-4 py-2 text-[13px] font-semibold transition-colors ${
-                topTab === t.k ? 'text-slate-900 dark:text-white' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.04] hover:text-slate-700 dark:text-slate-200'
+                topTab === t.k
+                  ? 'text-blue-700 dark:text-white'
+                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-white/[0.04] dark:hover:text-slate-200'
               }`}
             >
               {topTab === t.k && (
                 <motion.span
                   layoutId="account-top-tab"
                   transition={{ type: 'spring', stiffness: 460, damping: 32 }}
-                  className="absolute inset-0 rounded-xl bg-blue-50 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:ring-sky-400/35"
+                  className="absolute inset-0 rounded-xl bg-blue-50 ring-1 ring-blue-200 dark:bg-[#162544] dark:ring-sky-400/35"
                 />
               )}
               <span className="relative z-10">{t.l}</span>
@@ -225,14 +276,15 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
         </div>
       )}
 
-      {/* TAB 2: Nested Sub-Tabs + Proper Paginated Audit Table with Column Headers */}
+      {/* TAB 2: Active Sessions (Single-Device Kick) + Login Security Audit */}
       {topTab === 'audit' && (
-        <div className="mt-4 flex flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#0D1322]">
+        <div className="mt-4 flex flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-white/[0.07] dark:bg-[#0D1322]">
           {/* Nested Sub-Tabs Bar */}
-          <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 dark:border-white/[0.06] px-4 py-3">
-            <div className="inline-flex rounded-xl border border-slate-200 dark:border-white/[0.07] bg-slate-50 dark:bg-[#090E1A] p-0.5 text-[12px]">
+          <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-white/[0.06]">
+            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-[12px] dark:border-white/[0.07] dark:bg-[#090E1A]">
               {[
-                { k: 'all', l: '全部记录' },
+                { k: 'sessions', l: '活动登录设备' },
+                { k: 'all', l: '全部审计记录' },
                 { k: 'success', l: '成功登录' },
                 { k: 'failed', l: '失败告警' },
               ].map((st) => (
@@ -243,7 +295,9 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
                     setPage(1);
                   }}
                   className={`rounded-lg px-3 py-1 font-medium transition-colors ${
-                    auditTab === st.k ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300 dark:ring-0' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:text-slate-200'
+                    auditTab === st.k
+                      ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-[#162544] dark:text-sky-300 dark:ring-sky-400/30'
+                      : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
                   {st.l}
@@ -253,55 +307,185 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
 
             <button
               onClick={loadAudit}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/[0.03] px-3 py-1.5 text-[11px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.08]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-300 dark:hover:bg-white/[0.08]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
               刷新
             </button>
           </div>
 
-          {/* Table with Fixed Header */}
+          {auditTab === 'sessions' ? (
+            <div className="flex-1 overflow-auto">
+              <table className="w-full text-left text-[12px]">
+                <thead className="sticky top-0 z-10 border-b border-slate-200 bg-white text-[11px] font-medium text-slate-500 dark:border-white/[0.07] dark:bg-[#11192B] dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2.5">登录设备</th>
+                    <th className="px-4 py-2.5">IP 与地区</th>
+                    <th className="px-4 py-2.5">最近活跃</th>
+                    <th className="px-4 py-2.5 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
+                  {activeSessions.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-12 text-center text-slate-500 dark:text-slate-400">
+                        {loadingLogs ? '正在加载活动会话...' : '暂无活动登录设备'}
+                      </td>
+                    </tr>
+                  ) : (
+                    activeSessions.map((s) => (
+                      <tr key={s.id} className="transition-colors hover:bg-slate-50 dark:hover:bg-white/[0.03]">
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <Monitor className="h-4 w-4 text-blue-600 dark:text-sky-400" />
+                            <span className="font-medium text-slate-900 dark:text-white">{s.deviceName}</span>
+                            {s.isCurrent && (
+                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                当前会话
+                              </span>
+                            )}
+                          </div>
+                          {s.osInfo && <div className="mt-0.5 text-[11px] text-slate-400">{s.osInfo}</div>}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-mono text-blue-600 dark:text-sky-300">{s.ip || '-'}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {s.country}
+                            {s.city ? ` · ${s.city}` : ''}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3 text-slate-600 dark:text-slate-300">
+                          {new Date(s.lastActiveAt).toLocaleString('zh-CN')}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeSession(s)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-600 transition-colors hover:bg-rose-100 dark:border-rose-500/25 dark:bg-rose-500/10 dark:text-rose-300 dark:hover:bg-rose-500/20"
+                          >
+                            <PowerOff className="h-3 w-3" />
+                            {s.isCurrent ? '退出本端' : '强制下线'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <>
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-left text-[12px]">
+                  <thead className="sticky top-0 z-10 border-b border-slate-200 bg-white text-[11px] font-medium text-slate-500 dark:border-white/[0.07] dark:bg-[#11192B] dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-2.5">登录时间</th>
+                      <th className="px-4 py-2.5">登录设备</th>
+                      <th className="px-4 py-2.5">IP 地址</th>
+                      <th className="px-4 py-2.5">国家 / 地区</th>
+                      <th className="px-4 py-2.5 text-right">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
+                    {logins.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-12 text-center text-slate-500 dark:text-slate-400">
+                          {loadingLogs ? '正在加载审计记录...' : '暂无符合条件的登录记录'}
+                        </td>
+                      </tr>
+                    ) : (
+                      logins.map((l, idx) => (
+                        <tr key={l.id ?? idx} className="transition-colors hover:bg-slate-50 dark:hover:bg-white/[0.03]">
+                          <td className="whitespace-nowrap px-4 py-2.5 text-slate-700 dark:text-slate-300">
+                            {new Date(l.created_at).toLocaleString('zh-CN')}
+                          </td>
+                          <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-white">
+                            {l.device_name || '桌面客户端'}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-blue-600 dark:text-sky-300">{l.ip}</td>
+                          <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
+                            {l.country}
+                            {l.city ? ` · ${l.city}` : ''}
+                          </td>
+                          <td className="px-4 py-2.5 text-right">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                l.status === 'failed'
+                                  ? 'bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300'
+                                  : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                              }`}
+                            >
+                              {l.status === 'failed' ? '失败' : '成功'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <PaginationBar
+                pagination={pagination}
+                onPageChange={(p) => setPage(p)}
+                onPageSizeChange={(s) => {
+                  setPageSize(s);
+                  setPage(1);
+                }}
+              />
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Remote Connection Reports (Paginated) */}
+      {topTab === 'reports' && (
+        <div className="mt-4 flex flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-white/[0.07] dark:bg-[#0D1322]">
+          <div className="flex shrink-0 items-center justify-between border-b border-slate-200/80 px-4 py-3 dark:border-white/[0.06]">
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-slate-900 dark:text-white">
+              <History className="h-4 w-4 text-blue-600 dark:text-sky-400" />
+              远程连接历史报告
+            </div>
+            <button
+              onClick={loadReports}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-300 dark:hover:bg-white/[0.08]"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
           <div className="flex-1 overflow-auto">
             <table className="w-full text-left text-[12px]">
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#11192B] text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <thead className="sticky top-0 z-10 border-b border-slate-200 bg-white text-[11px] font-medium text-slate-500 dark:border-white/[0.07] dark:bg-[#11192B] dark:text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5">登录时间</th>
-                  <th className="px-4 py-2.5">登录设备</th>
-                  <th className="px-4 py-2.5">IP 地址</th>
-                  <th className="px-4 py-2.5">国家 / 地区</th>
-                  <th className="px-4 py-2.5 text-right">状态</th>
+                  <th className="px-4 py-2.5">发起时间</th>
+                  <th className="px-4 py-2.5">目标设备</th>
+                  <th className="px-4 py-2.5">目标 ID</th>
+                  <th className="px-4 py-2.5 text-right">连接模式</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
-                {logins.length === 0 ? (
+                {reports.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-12 text-center text-slate-500">
-                      {loadingLogs ? '正在加载审计记录...' : '暂无符合条件的登录记录'}
+                    <td colSpan={4} className="px-4 py-12 text-center text-slate-500 dark:text-slate-400">
+                      {loadingLogs ? '正在加载连接报告...' : '暂无远程连接记录'}
                     </td>
                   </tr>
                 ) : (
-                  logins.map((l, idx) => (
-                    <tr key={l.id ?? idx} className="transition-colors hover:bg-slate-50 dark:hover:bg-slate-50 dark:bg-white/[0.03]">
+                  reports.map((r) => (
+                    <tr key={r.id} className="transition-colors hover:bg-slate-50 dark:hover:bg-white/[0.03]">
                       <td className="whitespace-nowrap px-4 py-2.5 text-slate-700 dark:text-slate-300">
-                        {new Date(l.created_at).toLocaleString('zh-CN')}
+                        {new Date(r.created_at).toLocaleString('zh-CN')}
                       </td>
                       <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-white">
-                        {l.device_name || '桌面客户端'}
+                        {r.target_name || `设备 ${r.target_device_id.slice(-4)}`}
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-blue-600 dark:text-sky-300">{l.ip}</td>
-                      <td className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
-                        {l.country}
-                        {l.city ? ` · ${l.city}` : ''}
+                      <td className="px-4 py-2.5 font-mono text-blue-600 dark:text-sky-300">
+                        {formatDeviceId(r.target_device_id)}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                            l.status === 'failed'
-                              ? 'bg-rose-50 text-rose-600 dark:bg-rose-500/15 dark:text-rose-300'
-                              : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
-                          }`}
-                        >
-                          {l.status === 'failed' ? '失败' : '成功'}
+                        <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-[#162544] dark:text-sky-300">
+                          {r.mode === 'file' ? '文件传输' : r.mode === 'view' ? '仅查看' : '远程桌面'}
                         </span>
                       </td>
                     </tr>
@@ -310,13 +494,12 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
               </tbody>
             </table>
           </div>
-
           <PaginationBar
-            pagination={pagination}
-            onPageChange={(p) => setPage(p)}
+            pagination={reportPagination}
+            onPageChange={(p) => setReportPage(p)}
             onPageSizeChange={(s) => {
-              setPageSize(s);
-              setPage(1);
+              setReportPageSize(s);
+              setReportPage(1);
             }}
           />
         </div>

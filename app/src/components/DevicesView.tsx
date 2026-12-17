@@ -15,10 +15,20 @@ import {
   ScanEye,
   Pencil,
   Copy,
+  Star,
 } from 'lucide-react';
 import { formatDeviceId } from './RemoteView';
 import { PaginationBar } from './PaginationBar';
 import type { BootstrapData, DeviceGroup, ManagedDevice, PaginationMeta } from '../types';
+
+function formatRelativeTime(iso?: string): string {
+  if (!iso) return '离线';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return '刚刚在线';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return `${Math.floor(diffSec / 86400)} 天前`;
+}
 
 interface Props {
   data: BootstrapData;
@@ -37,6 +47,8 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
   const [pageSize, setPageSize] = useState(10);
   const [pagination, setPagination] = useState<PaginationMeta>({ page: 1, pageSize: 10, total: 0, totalPages: 1 });
   const [openMenuId, setOpenMenuId] = useState<number | string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Array<number | string>>([]);
+  const [batchGroup, setBatchGroup] = useState<string>('');
 
   // Add / Edit Device Modal (Fixed viewport-adaptive height)
   const [showAddModal, setShowAddModal] = useState(false);
@@ -239,8 +251,61 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
       onUnauthorized();
       return;
     }
+    setSelectedIds((cur) => cur.filter((x) => x !== id));
     onToast('已移除远程设备');
     await loadDevices();
+  };
+
+  const handleToggleFavorite = async (dev: ManagedDevice) => {
+    const next = !dev.isFavorite;
+    const res = await window.jubaodesk.updateDevice(dev.id, { isFavorite: next });
+    if (res.unauthorized) {
+      onUnauthorized();
+      return;
+    }
+    if (res.ok) {
+      onToast(next ? `已置顶收藏「${dev.name}」` : `已取消收藏「${dev.name}」`);
+      await loadDevices();
+    }
+  };
+
+  const handleToggleSelect = (id: number | string) => {
+    setSelectedIds((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  };
+
+  const handleBatchDelete = async () => {
+    if (selectedIds.length === 0) return;
+    const res = await window.jubaodesk.batchDevices({ action: 'delete', ids: selectedIds });
+    if (res.unauthorized) {
+      onUnauthorized();
+      return;
+    }
+    onToast(res.message);
+    if (res.ok) {
+      setSelectedIds([]);
+      await loadDevices();
+    }
+  };
+
+  const handleBatchMove = async () => {
+    if (selectedIds.length === 0 || !batchGroup) return;
+    const grp = groups.find((g) => g.name === batchGroup);
+    const res = await window.jubaodesk.batchDevices({
+      action: 'move_group',
+      ids: selectedIds,
+      groupId: grp?.id ?? null,
+      groupName: batchGroup,
+    });
+    if (res.unauthorized) {
+      onUnauthorized();
+      return;
+    }
+    onToast(res.message);
+    if (res.ok) {
+      setSelectedIds([]);
+      setBatchGroup('');
+      await loadDevices();
+    }
   };
 
   return (
@@ -315,10 +380,60 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
 
       {/* Main Professional Paginated Table with Fixed Headers & Action Dropdown Menu */}
       <div className="mt-4 flex flex-1 flex-col overflow-hidden rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#0D1322]">
+        {selectedIds.length > 0 && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-blue-200/80 bg-blue-50/90 px-4 py-2 text-[12px] dark:border-sky-400/25 dark:bg-[#13223D]">
+            <span className="font-semibold text-blue-700 dark:text-sky-300">已选择 {selectedIds.length} 台设备</span>
+            <div className="flex items-center gap-2">
+              <select
+                value={batchGroup}
+                onChange={(e) => setBatchGroup(e.target.value)}
+                className="h-7 rounded-lg border border-blue-200 bg-white px-2 text-[11.5px] text-slate-700 dark:border-white/15 dark:bg-[#090E1A] dark:text-slate-200"
+              >
+                <option value="">移动至分组...</option>
+                {groups.map((g) => (
+                  <option key={g.id} value={g.name}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!batchGroup}
+                onClick={handleBatchMove}
+                className="h-7 rounded-lg bg-blue-600 px-2.5 text-[11.5px] font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
+              >
+                确认移动
+              </button>
+              <button
+                type="button"
+                onClick={handleBatchDelete}
+                className="h-7 rounded-lg border border-rose-200 bg-rose-50 px-2.5 text-[11.5px] font-semibold text-rose-600 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+              >
+                批量删除
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className="h-7 rounded-lg px-2 text-[11.5px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex-1 overflow-auto">
           <table className="w-full text-left text-[12px]">
             <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#11192B] text-[11px] font-medium text-slate-500 dark:text-slate-400">
               <tr>
+                <th className="w-10 px-3 py-3 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前页"
+                    checked={devices.length > 0 && devices.every((d) => selectedIds.includes(d.id))}
+                    onChange={(e) => setSelectedIds(e.target.checked ? devices.map((d) => d.id) : [])}
+                    className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600"
+                  />
+                </th>
                 <th className="px-4 py-3">设备名称</th>
                 <th className="px-4 py-3">JubaoDesk ID</th>
                 <th className="px-4 py-3">所属分组</th>
@@ -330,7 +445,7 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
             <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
               {devices.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-14 text-center text-slate-500 dark:text-slate-400">
+                  <td colSpan={7} className="px-4 py-14 text-center text-slate-500 dark:text-slate-400">
                     {data.authUser
                       ? '暂无其他远程设备，在其他电脑登录同一账号将自动同步至此，或点击右上角「+ 添加设备」录入'
                       : '暂无远程设备，登录账号后多台电脑将自动云端同步，或点击右上角「+ 添加设备」手动录入'}
@@ -348,8 +463,25 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                         : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
                     }`}
                   >
+                    <td className="px-3 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择 ${dev.name}`}
+                        checked={selectedIds.includes(dev.id)}
+                        onChange={() => handleToggleSelect(dev.id)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 accent-blue-600"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFavorite(dev)}
+                          title={dev.isFavorite ? '取消置顶收藏' : '置顶收藏'}
+                          className="shrink-0 text-slate-300 transition-colors hover:text-amber-400 dark:text-slate-600 dark:hover:text-amber-400"
+                        >
+                          <Star className={`h-3.5 w-3.5 ${dev.isFavorite ? 'fill-amber-400 text-amber-400' : ''}`} />
+                        </button>
                         <Monitor className={`h-4 w-4 shrink-0 ${isSelf ? 'text-emerald-500 dark:text-emerald-400' : 'text-blue-600 dark:text-sky-400'}`} />
                         <div>
                           <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-white">
@@ -381,15 +513,18 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
-                          dev.isOnline || isSelf
-                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
-                            : 'bg-slate-100 text-slate-500 dark:bg-white/[0.06] dark:text-slate-400'
-                        }`}
-                      >
-                        {dev.isOnline || isSelf ? '在线' : '离线'}
-                      </span>
+                      {dev.isOnline || isSelf ? (
+                        <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          在线
+                        </span>
+                      ) : (
+                        <span
+                          title={dev.lastSeenAt ? new Date(dev.lastSeenAt).toLocaleString('zh-CN') : ''}
+                          className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-white/[0.06] dark:text-slate-400"
+                        >
+                          离线 · {formatRelativeTime(dev.lastSeenAt)}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="relative inline-flex items-center gap-1.5">

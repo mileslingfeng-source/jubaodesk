@@ -14,7 +14,7 @@ export function SiteFooter({ onNavigate }: { onNavigate: (path: string) => void 
               className="flex items-center gap-2.5 text-left font-extrabold text-slate-900"
             >
               <BrandLogo size={30} />
-              <span>JubaoDesk v1.4.2</span>
+              <span>JubaoDesk v1.5.0</span>
             </button>
             <p className="mt-3 max-w-md text-xs leading-relaxed text-slate-500">
               专业、流畅、全用户永久免费的开源远程控制平台。提供 60fps 低延迟远程桌面、一键快捷访问、树状分组设备云同步与端到端加密保护。

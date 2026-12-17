@@ -106,6 +106,22 @@ db.exec(`
     used INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS user_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    jti TEXT NOT NULL UNIQUE,
+    device_id TEXT DEFAULT '',
+    device_name TEXT DEFAULT '',
+    os_info TEXT DEFAULT '',
+    ip TEXT DEFAULT '',
+    country TEXT DEFAULT '未知',
+    city TEXT DEFAULT '',
+    revoked INTEGER NOT NULL DEFAULT 0,
+    last_active_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
 `);
 
 // Safe incremental migration for existing DBs
@@ -113,6 +129,7 @@ for (const sql of [
   "ALTER TABLE email_verifications ADD COLUMN code_hash TEXT NOT NULL DEFAULT ''",
   'ALTER TABLE email_verifications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1',
+  'ALTER TABLE devices ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0',
 ]) {
   try {
     db.exec(sql);
@@ -139,6 +156,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_devices_remote ON devices(remote_id);
   CREATE INDEX IF NOT EXISTS idx_login_logs_user_id ON login_logs(user_id, id DESC);
   CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON email_verifications(email, purpose, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, revoked, last_active_at DESC);
 `);
 
 export function hashOtp(email, purpose, code) {

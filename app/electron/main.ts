@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, clipboard, Tray, Menu, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, clipboard, Tray, Menu, nativeImage, shell, powerMonitor } from 'electron';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -55,6 +55,8 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
+let rebuildTrayMenuFn: (() => Promise<void>) | null = null;
+
 function setupTray(): void {
   if (tray) return;
   const iconPath = resolveAppIconPath();
@@ -67,6 +69,17 @@ function setupTray(): void {
   const rebuildMenu = async () => {
     const id = await getDeviceId().catch(() => '');
     const autoLaunch = app.getLoginItemSettings().openAtLogin;
+    const recent = (loadStore().history || []).slice(0, 5);
+    const recentItems =
+      recent.length > 0
+        ? recent.map((h) => ({
+            label: `${h.alias || h.id} (${h.id})`,
+            click: () => {
+              launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id);
+            },
+          }))
+        : [{ label: '暂无最近连接记录', enabled: false }];
+
     const menu = Menu.buildFromTemplate([
       { label: '打开 JubaoDesk 主界面', click: () => showMainWindow() },
       {
@@ -76,6 +89,7 @@ function setupTray(): void {
           if (id) clipboard.writeText(id);
         },
       },
+      { label: '最近连接', submenu: recentItems },
       { type: 'separator' },
       {
         label: '开机自动启动',
@@ -97,6 +111,7 @@ function setupTray(): void {
     ]);
     tray?.setContextMenu(menu);
   };
+  rebuildTrayMenuFn = rebuildMenu;
   rebuildMenu();
 }
 
@@ -207,7 +222,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.4.2');
+  desktopTelemetry.init(app.getVersion() || '1.5.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -218,6 +233,16 @@ app.whenReady().then(async () => {
   setupTray();
   sendDeviceHeartbeat();
   heartbeatTimer = setInterval(sendDeviceHeartbeat, 30000);
+
+  // Instant reconnect & heartbeat after Windows sleep/hibernation or screen unlock
+  const onPowerWake = () => {
+    sendDeviceHeartbeat();
+    const s = loadStore();
+    if (s.authToken) syncSelfDeviceToCloud(s.authToken, false).catch(() => {});
+  };
+  powerMonitor.on('resume', onPowerWake);
+  powerMonitor.on('unlock-screen', onPowerWake);
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -277,7 +302,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.4.2',
+    version: app.getVersion() || '1.5.0',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -291,7 +316,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.4.2';
+  const currentVersion = app.getVersion() || '1.5.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -413,7 +438,18 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
 
 ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
   const localId = await getDeviceId();
-  const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias, localId);
+  const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias, localId, async () => {
+    const curStore = loadStore();
+    const prefs = getPreferences(curStore);
+    if (prefs.refreshPwdAfterSession && (!curStore.quickAccessEnabled || !curStore.fixedPassword)) {
+      const nextPwd = generateRandomPassword(prefs.randomPasswordLength);
+      curStore.tempPassword = nextPwd;
+      saveStore(curStore);
+      await applyEnginePassword(nextPwd).catch(() => {});
+      mainWindow?.webContents.send('engine:password-rotated', nextPwd);
+    }
+  });
+  if (res.ok && rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
   return { ...res, history: loadStore().history };
 });
 
@@ -541,6 +577,58 @@ ipcMain.handle('auth:me', async (_e, opts?: { page?: number; pageSize?: number; 
 ipcMain.handle('auth:logout', () => {
   clearStaleAuth();
   return { ok: true };
+});
+
+ipcMain.handle('auth:sessions', async () => {
+  const store = loadStore();
+  if (!store.authToken) return { ok: false, unauthorized: true, sessions: [] };
+  const res = await backendFetch<{ sessions?: unknown[] }>('/api/v1/auth/sessions', { token: store.authToken });
+  if (res.status === 401 || res.status === 403) {
+    clearStaleAuth();
+    return { ok: false, unauthorized: true, sessions: [] };
+  }
+  return { ok: res.ok, sessions: res.data.sessions || [] };
+});
+
+ipcMain.handle('auth:revoke-session', async (_e, sessionId: number) => {
+  const store = loadStore();
+  if (!store.authToken) return { ok: false, unauthorized: true };
+  const res = await backendFetch<{ ok?: boolean; revokedSelf?: boolean; message?: string }>(
+    `/api/v1/auth/sessions/${sessionId}`,
+    { method: 'DELETE', token: store.authToken }
+  );
+  if (res.status === 401 || res.status === 403) {
+    clearStaleAuth();
+    return { ok: false, unauthorized: true };
+  }
+  if (res.ok && res.data.revokedSelf) {
+    clearStaleAuth();
+  }
+  return { ok: res.ok, revokedSelf: Boolean(res.data.revokedSelf), message: res.data.message || '该设备已强制下线' };
+});
+
+ipcMain.handle('sessions:me', async (_e, opts?: { page?: number; pageSize?: number }) => {
+  const store = loadStore();
+  if (!store.authToken) {
+    return { ok: false, unauthorized: true, sessions: [], pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 } };
+  }
+  const qs = new URLSearchParams({
+    page: String(opts?.page || 1),
+    pageSize: String(opts?.pageSize || 10),
+  });
+  const res = await backendFetch<{
+    sessions?: unknown[];
+    pagination?: { page: number; pageSize: number; total: number; totalPages: number };
+  }>(`/api/v1/sessions/me?${qs.toString()}`, { token: store.authToken });
+  if (res.status === 401 || res.status === 403) {
+    clearStaleAuth();
+    return { ok: false, unauthorized: true, sessions: [], pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 } };
+  }
+  return {
+    ok: res.ok,
+    sessions: res.data.sessions || [],
+    pagination: res.data.pagination || { page: 1, pageSize: 10, total: 0, totalPages: 1 },
+  };
 });
 
 // ============ DEVICES & GROUPS (SQLite Paginated) ============
@@ -671,7 +759,7 @@ ipcMain.handle(
   async (
     _e,
     id: number | string,
-    payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string }
+    payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string; isFavorite?: boolean }
   ) => {
     const store = loadStore();
     if (store.authToken && typeof id === 'number') {
@@ -691,6 +779,7 @@ ipcMain.handle(
       if (payload.name !== undefined) target.name = payload.name.trim();
       if (payload.groupName !== undefined) target.groupName = payload.groupName.trim();
       if (payload.description !== undefined) target.description = payload.description;
+      if (payload.isFavorite !== undefined) target.isFavorite = Boolean(payload.isFavorite);
       if (payload.quickPassword !== undefined) {
         target.quickPassword = payload.quickPassword.trim();
         target.hasQuickAccess = Boolean(target.quickPassword);
@@ -698,6 +787,48 @@ ipcMain.handle(
       saveStore(store);
     }
     return { ok: true, message: '设备信息已更新' };
+  }
+);
+
+ipcMain.handle(
+  'devices:batch',
+  async (
+    _e,
+    payload: { action: 'delete' | 'move_group'; ids: Array<number | string>; groupId?: number | null; groupName?: string }
+  ) => {
+    const store = loadStore();
+    if (store.authToken) {
+      const numIds = payload.ids.filter((x): x is number => typeof x === 'number');
+      const res = await backendFetch<{ ok?: boolean; affected?: number; message?: string }>('/api/v1/devices/batch', {
+        method: 'POST',
+        token: store.authToken,
+        body: { action: payload.action, ids: numIds, groupId: payload.groupId, groupName: payload.groupName },
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearStaleAuth();
+        return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
+      }
+      return { ok: res.ok, affected: res.data.affected || 0, message: res.data.message || '批量操作完成' };
+    }
+    const idSet = new Set(payload.ids.map(String));
+    if (payload.action === 'delete') {
+      const before = store.localDevices.length;
+      store.localDevices = store.localDevices.filter((d) => !idSet.has(String(d.id)));
+      saveStore(store);
+      return { ok: true, affected: before - store.localDevices.length, message: `已删除 ${before - store.localDevices.length} 台设备` };
+    }
+    if (payload.action === 'move_group' && payload.groupName) {
+      let count = 0;
+      for (const d of store.localDevices) {
+        if (idSet.has(String(d.id))) {
+          d.groupName = payload.groupName;
+          count += 1;
+        }
+      }
+      saveStore(store);
+      return { ok: true, affected: count, message: `已移动 ${count} 台设备至「${payload.groupName}」` };
+    }
+    return { ok: false, message: '无效批量操作' };
   }
 );
 

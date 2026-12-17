@@ -28,10 +28,33 @@ export interface ManagedDevice {
   remoteId: string;
   quickPassword?: string;
   hasQuickAccess: boolean;
+  isFavorite?: boolean;
   description?: string;
   osName?: string;
   isOnline: boolean;
   lastSeenAt: string;
+}
+
+export interface ActiveSessionRow {
+  id: number;
+  deviceId: string;
+  deviceName: string;
+  osInfo: string;
+  ip: string;
+  country: string;
+  city: string;
+  lastActiveAt: string;
+  createdAt: string;
+  isCurrent: boolean;
+}
+
+export interface ConnectionReportRow {
+  id: number;
+  source_device_id: string;
+  target_device_id: string;
+  target_name: string;
+  mode: string;
+  created_at: string;
 }
 
 export interface DeviceGroup {
@@ -56,12 +79,17 @@ export interface AppPreferences {
   closeToTray: boolean;
   randomPasswordLength: 6 | 8 | 10;
   refreshPwdAfterSession: boolean;
+  lockAfterSessionEnd: boolean;
   accessControl: 'full' | 'view' | 'confirm';
   allowClipboard: boolean;
   allowFileTransfer: boolean;
   allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
+  fpsLimit: 30 | 60 | 120;
+  codecPreference: 'vp9' | 'av1' | 'h264';
+  proxyMode: 'none' | 'system' | 'socks5';
+  proxyAddress: string;
   removeRemoteWallpaper: boolean;
   showRemoteCursor: boolean;
   enableAudio: boolean;
@@ -129,6 +157,23 @@ declare global {
         recentLogins: LoginAuditRow[];
         pagination: PaginationMeta;
       }>;
+      listAuthSessions: () => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        sessions: ActiveSessionRow[];
+      }>;
+      revokeAuthSession: (sessionId: number) => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        revokedSelf?: boolean;
+        message?: string;
+      }>;
+      listConnectionReports: (opts?: { page?: number; pageSize?: number }) => Promise<{
+        ok: boolean;
+        unauthorized?: boolean;
+        sessions: ConnectionReportRow[];
+        pagination: PaginationMeta;
+      }>;
       logout: () => Promise<{ ok: boolean }>;
       listDevices: (opts?: { page?: number; pageSize?: number; q?: string; filter?: string; group?: string }) => Promise<{
         ok: boolean;
@@ -147,8 +192,14 @@ declare global {
       }) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       updateDevice: (
         id: number | string,
-        payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string }
+        payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string; isFavorite?: boolean }
       ) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
+      batchDevices: (payload: {
+        action: 'delete' | 'move_group';
+        ids: Array<number | string>;
+        groupId?: number | null;
+        groupName?: string;
+      }) => Promise<{ ok: boolean; unauthorized?: boolean; affected?: number; message: string }>;
       deleteDevice: (id: number | string) => Promise<{ ok: boolean; unauthorized?: boolean }>;
       addGroup: (name: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       renameGroup: (id: number, name: string, oldName?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
