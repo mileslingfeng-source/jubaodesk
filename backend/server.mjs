@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.3.0',
-  buildSha: process.env.BUILD_SHA || 'prod-1.3.0',
+  version: '1.3.1',
+  buildSha: process.env.BUILD_SHA || 'prod-1.3.1',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -339,8 +339,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = await lookupGeoIp(ip);
       recordDownloadEvent(db, {
-        version: body.version || '1.3.0',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.3.0-x64.exe',
+        version: body.version || '1.3.1',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.3.1-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -395,14 +395,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.3.0', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.3.1', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.3.0',
-        minSupportedVersion: '1.3.0',
+        latestVersion: '1.3.1',
+        minSupportedVersion: '1.3.1',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -840,7 +840,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.3.0'),
+        appVersion: String(body.version || '1.3.1'),
         ip,
         geo,
       });

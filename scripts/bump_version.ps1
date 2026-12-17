@@ -15,6 +15,7 @@ $Files = @(
     "backend\analytics-db.mjs",
     "backend\telemetry-core.mjs",
     "backend\telemetry.test.mjs",
+    "app\electron\engine.ts",
     "app\electron\main.ts",
     "app\electron\telemetry.ts",
     "app\src\App.tsx",

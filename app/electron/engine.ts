@@ -285,6 +285,25 @@ export function launchRemoteSession(
   }
 }
 
+function friendlyHttpError(status: number): string {
+  if (status === 401) return '账号或密码错误，请核对后重试';
+  if (status === 403) return '当前请求暂时受限，请稍后重试';
+  if (status === 404) return '请求的服务暂不可用，请更新到最新版本';
+  if (status === 429) return '操作过于频繁，请稍后再试';
+  if (status >= 500) return '服务暂时繁忙，请稍后重试';
+  return '网络连接异常，请检查网络后重试';
+}
+
+function sanitizeClientMessage(rawMsg: unknown, status: number): string {
+  const s = typeof rawMsg === 'string' ? rawMsg.trim() : '';
+  if (!s || /<\/?(?:html|head|body|title|center|h1|div|script)\b|<!doctype|nginx|cloudflare/i.test(s)) {
+    return friendlyHttpError(status);
+  }
+  return s;
+}
+
+const CLIENT_UA = 'JubaoDesk-Desktop/1.3.1 (Windows)';
+
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,
   opts: { method?: string; body?: Record<string, unknown>; token?: string } = {}
@@ -307,6 +326,7 @@ export async function backendFetch<T = Record<string, unknown>>(
           timeout: 8000,
           headers: {
             Host: INTERNAL_NODE.domain,
+            'User-Agent': CLIENT_UA,
             'Content-Type': 'application/json',
             Accept: 'application/json',
             ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
@@ -318,14 +338,19 @@ export async function backendFetch<T = Record<string, unknown>>(
           res.on('data', (c: Buffer) => chunks.push(c));
           res.on('end', () => {
             const raw = Buffer.concat(chunks).toString('utf8');
-            let parsed: unknown = {};
-            try {
-              parsed = JSON.parse(raw);
-            } catch {
-              parsed = { message: raw };
-            }
             const status = res.statusCode || 0;
-            resolve({ ok: status >= 200 && status < 300, status, data: parsed as T });
+            const ok = status >= 200 && status < 300;
+            let parsed: Record<string, unknown> = {};
+            try {
+              const j = JSON.parse(raw);
+              parsed = j && typeof j === 'object' ? (j as Record<string, unknown>) : {};
+            } catch {
+              parsed = { message: friendlyHttpError(status) };
+            }
+            if (!ok) {
+              parsed.message = sanitizeClientMessage(parsed.message, status);
+            }
+            resolve({ ok, status, data: parsed as T });
           });
         }
       );
@@ -345,13 +370,18 @@ export async function backendFetch<T = Record<string, unknown>>(
     const res = await fetch(`${INTERNAL_NODE.backendApi}${endpoint}`, {
       method: opts.method || 'GET',
       headers: {
+        'User-Agent': CLIENT_UA,
         'Content-Type': 'application/json',
+        Accept: 'application/json',
         ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
       },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
-    const data = (await res.json().catch(() => ({}))) as T;
-    return { ok: res.ok, status: res.status, data };
+    const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      parsed.message = sanitizeClientMessage(parsed.message, res.status);
+    }
+    return { ok: res.ok, status: res.status, data: parsed as T };
   } catch {
     return { ok: false, status: 0, data: { message: '网络连接异常，请稍后重试' } as unknown as T };
   }
