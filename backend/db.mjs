@@ -121,9 +121,21 @@ for (const sql of [
   }
 }
 
-// High-frequency query indexes for production pagination & heartbeat
+// Deduplicate any historical duplicate (user_id, remote_id) before enforcing unique constraint
+try {
+  db.exec(`
+    DELETE FROM devices
+    WHERE id NOT IN (
+      SELECT MAX(id) FROM devices GROUP BY user_id, remote_id
+    );
+  `);
+} catch {
+  // ignore
+}
+
+// High-frequency query indexes for production pagination, heartbeat & multi-device upsert
 db.exec(`
-  CREATE INDEX IF NOT EXISTS idx_devices_user_remote ON devices(user_id, remote_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_user_remote_unique ON devices(user_id, remote_id);
   CREATE INDEX IF NOT EXISTS idx_devices_remote ON devices(remote_id);
   CREATE INDEX IF NOT EXISTS idx_login_logs_user_id ON login_logs(user_id, id DESC);
   CREATE INDEX IF NOT EXISTS idx_email_verif_lookup ON email_verifications(email, purpose, id DESC);

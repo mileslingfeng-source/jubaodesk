@@ -80,6 +80,18 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
     loadDevices();
   }, [loadDevices, data.authUser]);
 
+  // Real-time multi-device sync: refresh cloud device list on window focus & every 30s
+  useEffect(() => {
+    if (!data.authUser) return;
+    const onFocus = () => loadDevices();
+    window.addEventListener('focus', onFocus);
+    const timer = setInterval(loadDevices, 30000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      clearInterval(timer);
+    };
+  }, [data.authUser, loadDevices]);
+
   // Close row menu when clicking outside
   useEffect(() => {
     const close = () => setOpenMenuId(null);
@@ -87,7 +99,16 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
     return () => window.removeEventListener('click', close);
   }, []);
 
+  const isLocalDevice = useCallback(
+    (remoteId: string) => remoteId.replace(/\D/g, '') === data.deviceId.replace(/\D/g, ''),
+    [data.deviceId]
+  );
+
   const handleDeviceConnect = async (dev: ManagedDevice, mode: 'desktop' | 'file' | 'view' = 'desktop') => {
+    if (isLocalDevice(dev.remoteId)) {
+      onToast('不能远程控制本机自己，请在其他电脑登录同一账号连接此主机');
+      return;
+    }
     if (dev.hasQuickAccess && dev.quickPassword) {
       await onConnect(dev.remoteId, mode, dev.quickPassword, dev.name);
       return;
@@ -212,25 +233,6 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
     }
   };
 
-  const handleAddThisPc = async () => {
-    const res = await window.jubaodesk.addDevice({
-      name: data.hostname || '本机电脑',
-      remoteId: data.deviceId,
-      groupName: groups[0]?.name || '我的电脑',
-      quickPassword: data.quickAccessEnabled ? data.fixedPassword : '',
-      description: '通过“一键添加本机”录入',
-    });
-    if (res.unauthorized) {
-      onUnauthorized();
-      return;
-    }
-    onToast(res.ok ? `已将本机「${data.hostname}」加入设备列表` : res.message);
-    if (res.ok) {
-      setPage(1);
-      await loadDevices();
-    }
-  };
-
   const handleDelete = async (id: number | string) => {
     const res = await window.jubaodesk.deleteDevice(id);
     if (res.unauthorized) {
@@ -299,14 +301,6 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
               className="h-9 w-56 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-100/90 dark:bg-[#0B101C] pr-3 pl-9 text-[12px] text-slate-900 dark:text-white placeholder:text-slate-500 focus:border-blue-600 dark:focus:border-sky-400/60 focus:outline-none"
             />
           </div>
-          <button
-            type="button"
-            onClick={handleAddThisPc}
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 text-[12px] font-semibold text-blue-700 transition-colors hover:bg-blue-100 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
-          >
-            <Monitor className="h-3.5 w-3.5" />
-            <span>添加本机</span>
-          </button>
           <motion.button
             whileHover={{ scale: 1.02 }}
             whileTap={{ scale: 0.98 }}
@@ -334,53 +328,45 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
-              {/* Pinned Current Device Row on Page 1 when unfiltered */}
-              {page === 1 && !search && groupFilter === 'all' && (
-                <tr className="bg-sky-500/[0.04]">
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-2.5">
-                      <Monitor className="h-4 w-4 shrink-0 text-emerald-400" />
-                      <span className="font-semibold text-slate-900 dark:text-white">{data.hostname}</span>
-                      <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300">此设备</span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">{formatDeviceId(data.deviceId)}</td>
-                  <td className="px-4 py-3 text-slate-500 dark:text-slate-400">本机</td>
-                  <td className="px-4 py-3">
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {data.quickAccessEnabled ? '固定密码已开启' : '随机密码'}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                      在线
-                    </span>
-                  </td>
-                  <td className="px-4 py-3 text-right text-[11px] text-slate-500">当前主机</td>
-                </tr>
-              )}
-
               {devices.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-4 py-14 text-center text-slate-500">
-                    暂无远程托管设备，点击右上角「+ 添加设备」快速录入
+                  <td colSpan={6} className="px-4 py-14 text-center text-slate-500 dark:text-slate-400">
+                    {data.authUser
+                      ? '暂无其他远程设备，在其他电脑登录同一账号将自动同步至此，或点击右上角「+ 添加设备」录入'
+                      : '暂无远程设备，登录账号后多台电脑将自动云端同步，或点击右上角「+ 添加设备」手动录入'}
                   </td>
                 </tr>
               ) : (
-                devices.map((dev) => (
-                  <tr key={dev.id} className="transition-colors hover:bg-slate-50 dark:hover:bg-slate-50 dark:bg-white/[0.03]">
+                devices.map((dev) => {
+                  const isSelf = isLocalDevice(dev.remoteId);
+                  return (
+                  <tr
+                    key={dev.id}
+                    className={`transition-colors ${
+                      isSelf
+                        ? 'bg-blue-50/40 dark:bg-[#13203A]/50'
+                        : 'hover:bg-slate-50 dark:hover:bg-white/[0.03]'
+                    }`}
+                  >
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2.5">
-                        <Monitor className="h-4 w-4 shrink-0 text-blue-600 dark:text-sky-400" />
+                        <Monitor className={`h-4 w-4 shrink-0 ${isSelf ? 'text-emerald-500 dark:text-emerald-400' : 'text-blue-600 dark:text-sky-400'}`} />
                         <div>
-                          <div className="font-medium text-slate-900 dark:text-white">{dev.name}</div>
-                          {dev.description && <div className="max-w-[200px] truncate text-[11px] text-slate-500">{dev.description}</div>}
+                          <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-white">
+                            <span>{dev.name}</span>
+                            {isSelf && (
+                              <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-sky-500/20 dark:text-sky-300">
+                                此设备
+                              </span>
+                            )}
+                          </div>
+                          {dev.description && <div className="max-w-[200px] truncate text-[11px] text-slate-500 dark:text-slate-400">{dev.description}</div>}
                         </div>
                       </div>
                     </td>
                     <td className="px-4 py-3 font-mono text-slate-700 dark:text-slate-300">{formatDeviceId(dev.remoteId)}</td>
                     <td className="px-4 py-3">
-                      <span className="rounded-md bg-slate-100 dark:bg-white/[0.05] px-2 py-0.5 text-[11px] text-slate-700 dark:text-slate-300">
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700 dark:bg-white/[0.06] dark:text-slate-300">
                         {dev.groupName || '未分组'}
                       </span>
                     </td>
@@ -391,26 +377,34 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                           一键免密
                         </span>
                       ) : (
-                        <span className="text-[11px] text-slate-500">每次输密</span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">每次输密</span>
                       )}
                     </td>
                     <td className="px-4 py-3">
                       <span
                         className={`rounded-full px-2.5 py-0.5 text-[10px] font-medium ${
-                          dev.isOnline ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300' : 'bg-slate-100 dark:bg-white/[0.06] text-slate-500 dark:text-slate-400'
+                          dev.isOnline || isSelf
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : 'bg-slate-100 text-slate-500 dark:bg-white/[0.06] dark:text-slate-400'
                         }`}
                       >
-                        {dev.isOnline ? '在线' : '离线'}
+                        {dev.isOnline || isSelf ? '在线' : '离线'}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="relative inline-flex items-center gap-1.5">
-                        <button
-                          onClick={() => handleDeviceConnect(dev, 'desktop')}
-                          className="rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-semibold text-slate-900 dark:text-white transition-colors hover:bg-blue-700 dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300 dark:hover:bg-sky-500/30"
-                        >
-                          {dev.hasQuickAccess ? '快速连接' : '连接'}
-                        </button>
+                        {isSelf ? (
+                          <span className="rounded-lg border border-slate-200 bg-slate-100/80 px-2.5 py-1 text-[11px] font-medium text-slate-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-400">
+                            当前主机
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => handleDeviceConnect(dev, 'desktop')}
+                            className="rounded-lg bg-blue-600 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-blue-700 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/30"
+                          >
+                            {dev.hasQuickAccess ? '快速连接' : '连接'}
+                          </button>
+                        )}
 
                         {/* Compact Action Dropdown Menu (收拢多余操作项) */}
                         <button
@@ -419,7 +413,7 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                             setOpenMenuId((cur) => (cur === dev.id ? null : dev.id));
                           }}
                           aria-label="更多操作"
-                          className="rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/[0.03] p-1 text-slate-500 dark:text-slate-400 transition-colors hover:bg-slate-100 dark:hover:bg-white/[0.08] hover:text-slate-900 dark:hover:text-white"
+                          className="rounded-lg border border-slate-200 bg-slate-50 p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:border-white/10 dark:bg-white/[0.03] dark:text-slate-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
@@ -432,34 +426,38 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                               exit={{ opacity: 0, scale: 0.95, y: 4 }}
                               transition={{ duration: 0.12 }}
                               onClick={(e) => e.stopPropagation()}
-                              className="absolute top-full right-0 z-30 mt-1.5 w-40 overflow-hidden rounded-xl border border-slate-200 dark:border-white/12 bg-white dark:bg-[#11192B] p-1 text-left shadow-2xl"
+                              className="absolute top-full right-0 z-30 mt-1.5 w-40 overflow-hidden rounded-xl border border-slate-200 bg-white p-1 text-left shadow-2xl dark:border-white/12 dark:bg-[#11192B]"
                             >
-                              <button
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  handleDeviceConnect(dev, 'file');
-                                }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
-                              >
-                                <FolderSync className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-                                文件传输
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  handleDeviceConnect(dev, 'view');
-                                }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
-                              >
-                                <ScanEye className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-                                仅查看屏幕
-                              </button>
+                              {!isSelf && (
+                                <>
+                                  <button
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      handleDeviceConnect(dev, 'file');
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                                  >
+                                    <FolderSync className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
+                                    文件传输
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      handleDeviceConnect(dev, 'view');
+                                    }}
+                                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+                                  >
+                                    <ScanEye className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
+                                    仅查看屏幕
+                                  </button>
+                                </>
+                              )}
                               <button
                                 onClick={() => {
                                   setOpenMenuId(null);
                                   openEditModal(dev);
                                 }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
                               >
                                 <Pencil className="h-3.5 w-3.5 text-amber-400" />
                                 编辑设备 / 密码
@@ -470,7 +468,7 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                                   await window.jubaodesk.copy(dev.remoteId);
                                   onToast('已复制设备 ID');
                                 }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
                               >
                                 <Copy className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
                                 复制设备 ID
@@ -481,7 +479,7 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                                   setOpenMenuId(null);
                                   handleDelete(dev.id);
                                 }}
-                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-rose-300 hover:bg-rose-500/15"
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-[12px] text-rose-600 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-500/15"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                                 删除设备
@@ -492,7 +490,8 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

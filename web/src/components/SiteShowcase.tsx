@@ -30,7 +30,7 @@ interface Edition {
 const EDITIONS: Edition[] = [
   {
     id: 'win-x64',
-    name: 'Windows 专业版 v1.4.0 (x64)',
+    name: 'Windows 专业版 v1.4.1 (x64)',
     tag: '主推 · 永久免费',
     os: 'Windows 10 / 11 (64位)',
     size: '133.2 MB',

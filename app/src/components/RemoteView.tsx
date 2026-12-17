@@ -64,6 +64,10 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
       onToast('请输入完整的对方设备 ID');
       return;
     }
+    if (clean === data.deviceId.replace(/\D/g, '')) {
+      onToast('不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接）');
+      return;
+    }
     setConnecting(true);
     await onConnect(clean, mode, remotePwd);
     setConnecting(false);

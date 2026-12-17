@@ -308,12 +308,20 @@ export function launchRemoteSession(
   remoteId: string,
   mode: 'desktop' | 'file' | 'view',
   password?: string,
-  alias?: string
+  alias?: string,
+  localDeviceId?: string
 ): { ok: boolean; error?: string } {
   const exe = findEngineExe();
   if (!exe) return { ok: false, error: '未检测到本地远控核心，请重新安装程序' };
   const cleanId = remoteId.replace(/\D/g, '');
   if (cleanId.length < 6) return { ok: false, error: '请输入有效的设备 ID' };
+  const cleanLocal = String(localDeviceId || '').replace(/\D/g, '');
+  if (cleanLocal && cleanId === cleanLocal) {
+    return {
+      ok: false,
+      error: '不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接此主机）',
+    };
+  }
 
   const args: string[] = [];
   if (mode === 'file') args.push('--file-transfer', cleanId);
@@ -376,7 +384,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.4.0 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.4.1 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

@@ -99,6 +99,50 @@ function clearStaleAuth(): void {
   }
 }
 
+async function syncSelfDeviceToCloud(token: string, syncQuickPassword = false): Promise<void> {
+  if (!token) return;
+  try {
+    const deviceId = await getDeviceId();
+    if (!deviceId) return;
+    const store = loadStore();
+    await backendFetch('/api/v1/devices/sync-self', {
+      method: 'POST',
+      token,
+      body: {
+        remoteId: deviceId,
+        hostname: os.hostname(),
+        osName: `${os.type()} ${os.release()}`,
+        syncQuickPassword,
+        quickPassword: store.quickAccessEnabled ? store.fixedPassword : '',
+      },
+    });
+  } catch {
+    // non-fatal background sync
+  }
+}
+
+async function mergeLocalDevicesToCloud(token: string): Promise<void> {
+  if (!token) return;
+  try {
+    const store = loadStore();
+    const localId = await getDeviceId().catch(() => '');
+    const candidates = (store.localDevices || []).filter((d) => d.remoteId && d.remoteId !== localId);
+    if (candidates.length === 0) return;
+    const res = await backendFetch<{ ok?: boolean }>('/api/v1/devices/merge-local', {
+      method: 'POST',
+      token,
+      body: { devices: candidates },
+    });
+    if (res.ok) {
+      // Keep localDevices intact if offline; cloud is now authoritative when logged in
+      store.localDevices = [];
+      saveStore(store);
+    }
+  } catch {
+    // non-fatal; retry on next login
+  }
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1160,
@@ -153,7 +197,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.4.0');
+  desktopTelemetry.init(app.getVersion() || '1.4.1');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -223,7 +267,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.4.0',
+    version: app.getVersion() || '1.4.1',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -237,7 +281,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.4.0';
+  const currentVersion = app.getVersion() || '1.4.1';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -293,6 +337,10 @@ ipcMain.handle('app:bootstrap', async () => {
       store.authUser = check.data.user;
       saveStore(store);
       authUser = check.data.user;
+      // Background lossless sync of current machine & any offline local devices
+      mergeLocalDevicesToCloud(store.authToken)
+        .then(() => syncSelfDeviceToCloud(store.authToken!, false))
+        .catch(() => {});
     }
   } else if (store.authUser) {
     clearStaleAuth();
@@ -342,6 +390,9 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
   store.quickAccessEnabled = enabled;
   store.fixedPassword = fixedPassword.trim();
   saveStore(store);
+  if (store.authToken) {
+    syncSelfDeviceToCloud(store.authToken, true).catch(() => {});
+  }
   return {
     ok: true,
     quickAccessEnabled: store.quickAccessEnabled,
@@ -350,8 +401,9 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
   };
 });
 
-ipcMain.handle('engine:connect', (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
-  const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias);
+ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
+  const localId = await getDeviceId();
+  const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias, localId);
   return { ...res, history: loadStore().history };
 });
 
@@ -380,6 +432,8 @@ ipcMain.handle('auth:register', async (_e, payload: { username: string; email: s
     store.authToken = res.data.token;
     store.authUser = res.data.user;
     saveStore(store);
+    await mergeLocalDevicesToCloud(res.data.token);
+    await syncSelfDeviceToCloud(res.data.token, false);
     return { ok: true, user: res.data.user };
   }
   return { ok: false, message: res.data.message || '注册失败' };
@@ -401,6 +455,8 @@ ipcMain.handle('auth:login', async (_e, payload: { account: string; password: st
     store.authToken = res.data.token;
     store.authUser = res.data.user;
     saveStore(store);
+    await mergeLocalDevicesToCloud(res.data.token);
+    await syncSelfDeviceToCloud(res.data.token, false);
     return { ok: true, user: res.data.user };
   }
   return { ok: false, message: res.data.message || '账号或密码错误' };
@@ -549,6 +605,11 @@ ipcMain.handle(
     _e,
     payload: { name: string; remoteId: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string }
   ) => {
+    const cleanId = payload.remoteId.replace(/\D/g, '');
+    const localId = await getDeviceId().catch(() => '');
+    if (localId && cleanId === localId) {
+      return { ok: false, message: '登录账号后本机将自动同步到云端列表，无需手动添加本机' };
+    }
     const store = loadStore();
     if (store.authToken) {
       const res = await backendFetch<{ ok?: boolean; message?: string }>('/api/v1/devices', {
@@ -562,12 +623,22 @@ ipcMain.handle(
       }
       return { ok: res.ok, message: res.data.message || (res.ok ? '设备已添加至云端' : '添加失败') };
     }
-    const cleanId = payload.remoteId.replace(/\D/g, '');
     if (!payload.name.trim() || cleanId.length < 6) {
       return { ok: false, message: '请填写设备名称与有效设备 ID' };
     }
     const groupName = (payload.groupName || '我的电脑').trim();
     if (!store.localGroups.includes(groupName)) store.localGroups.push(groupName);
+    const dup = store.localDevices.find((d) => d.remoteId === cleanId);
+    if (dup) {
+      dup.name = payload.name.trim();
+      dup.groupName = groupName;
+      dup.quickPassword = (payload.quickPassword || '').trim();
+      dup.hasQuickAccess = Boolean(dup.quickPassword);
+      dup.description = payload.description || '';
+      dup.lastSeenAt = new Date().toISOString();
+      saveStore(store);
+      return { ok: true, message: '该设备已存在，已更新信息' };
+    }
     store.localDevices.unshift({
       id: `local-${Date.now()}`,
       groupName,

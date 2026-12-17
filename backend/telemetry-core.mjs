@@ -283,8 +283,8 @@ export class TelemetryClient {
         : String(process.env.TELEMETRY_ENABLED ?? 'true').toLowerCase() !== 'false';
     this.endpoint = options.endpoint ?? process.env.TELEMETRY_ENDPOINT ?? '';
     this.service = options.service || 'jubaodesk-backend';
-    this.version = options.version || '1.4.0';
-    this.buildSha = options.buildSha || process.env.BUILD_SHA || 'local-1.4.0';
+    this.version = options.version || '1.4.1';
+    this.buildSha = options.buildSha || process.env.BUILD_SHA || 'local-1.4.1';
     this.environment = options.environment || process.env.NODE_ENV || 'production';
     this.sampleRate = Number(options.sampleRate ?? process.env.TELEMETRY_SAMPLE_RATE ?? 0.05);
     this.batchSize = Number(options.batchSize || 20);

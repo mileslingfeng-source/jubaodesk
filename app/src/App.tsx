@@ -37,7 +37,7 @@ export default function App() {
   const [quickQuery, setQuickQuery] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.4.0');
+  const [appVersion, setAppVersion] = useState('1.4.1');
 
   useEffect(() => {
     window.jubaodesk
@@ -341,13 +341,17 @@ export default function App() {
               onSubmit={async (e) => {
                 e.preventDefault();
                 const clean = quickQuery.replace(/\D/g, '');
-                if (clean.length >= 6) {
-                  setShowSearch(false);
-                  setQuickQuery('');
-                  await handleConnect(clean, 'desktop');
-                } else {
+                if (clean.length < 6) {
                   showToast('请输入至少 6 位设备 ID');
+                  return;
                 }
+                if (data?.deviceId && clean === data.deviceId.replace(/\D/g, '')) {
+                  showToast('不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接）');
+                  return;
+                }
+                setShowSearch(false);
+                setQuickQuery('');
+                await handleConnect(clean, 'desktop');
               }}
               className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-white/12 dark:bg-[#11192B]"
             >

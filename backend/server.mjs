@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.4.0',
-  buildSha: process.env.BUILD_SHA || 'prod-1.4.0',
+  version: '1.4.1',
+  buildSha: process.env.BUILD_SHA || 'prod-1.4.1',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -339,8 +339,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = await lookupGeoIp(ip);
       recordDownloadEvent(db, {
-        version: body.version || '1.4.0',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.4.0-x64.exe',
+        version: body.version || '1.4.1',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.4.1-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -395,14 +395,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.4.0', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.4.1', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.4.0',
-        minSupportedVersion: '1.4.0',
+        latestVersion: '1.4.1',
+        minSupportedVersion: '1.4.1',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -840,7 +840,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.4.0'),
+        appVersion: String(body.version || '1.4.1'),
         ip,
         geo,
       });
@@ -941,6 +941,36 @@ const server = http.createServer(async (req, res) => {
       }
       const pwd = String(body.quickPassword || '').trim();
       const now = new Date().toISOString();
+      const existing = db.prepare('SELECT * FROM devices WHERE user_id = ? AND remote_id = ?').get(user.id, remoteId);
+      if (existing) {
+        const nextGroupId = groupId !== null ? groupId : existing.group_id;
+        const nextPwdEnc = body.quickPassword !== undefined ? (pwd ? encryptText(pwd) : '') : existing.quick_password_enc;
+        const nextHasQuick = body.quickPassword !== undefined ? (pwd ? 1 : 0) : existing.has_quick_access;
+        const nextDesc = body.description !== undefined ? String(body.description || '') : existing.description;
+        db.prepare(
+          `UPDATE devices
+           SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, description = ?,
+               os_name = CASE WHEN ? != '' THEN ? ELSE os_name END,
+               hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
+               last_seen_at = ?
+           WHERE id = ? AND user_id = ?`
+        ).run(
+          name,
+          nextGroupId,
+          nextPwdEnc,
+          nextHasQuick,
+          nextDesc,
+          String(body.osName || ''),
+          String(body.osName || ''),
+          String(body.hostname || ''),
+          String(body.hostname || ''),
+          now,
+          existing.id,
+          user.id
+        );
+        return sendJson(res, 200, { ok: true, id: existing.id, upserted: true, message: '该设备已存在，已同步更新信息' });
+      }
+
       const ins = db
         .prepare(
           `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
@@ -959,7 +989,117 @@ const server = http.createServer(async (req, res) => {
           now,
           now
         );
-      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid) });
+      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid), message: '设备已添加' });
+    }
+
+    // Multi-device auto-register & lossless self-sync (same account across multiple PCs)
+    if (method === 'POST' && p === '/api/v1/devices/sync-self') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      const remoteId = String(body.remoteId || body.deviceId || '').replace(/\D/g, '');
+      if (remoteId.length < 6) {
+        return sendJson(res, 400, { code: 'INVALID_DEVICE_ID', message: '无效本机设备 ID' });
+      }
+      const hostname = String(body.hostname || '').trim() || `设备 ${remoteId.slice(-4)}`;
+      const osName = String(body.osName || 'Windows').trim();
+      const syncQuickPassword = Boolean(body.syncQuickPassword);
+      const quickPassword = String(body.quickPassword || '').trim();
+      const now = new Date().toISOString();
+
+      const existing = db.prepare('SELECT * FROM devices WHERE user_id = ? AND remote_id = ?').get(user.id, remoteId);
+      if (existing) {
+        // Never overwrite user's custom alias, group, or description on auto-sync
+        const nextPwdEnc = syncQuickPassword
+          ? quickPassword
+            ? encryptText(quickPassword)
+            : ''
+          : existing.quick_password_enc;
+        const nextHasQuick = syncQuickPassword ? (quickPassword ? 1 : 0) : existing.has_quick_access;
+        db.prepare(
+          `UPDATE devices
+           SET hostname = ?, os_name = ?, is_online = 1, last_seen_at = ?,
+               quick_password_enc = ?, has_quick_access = ?
+           WHERE id = ? AND user_id = ?`
+        ).run(hostname, osName, now, nextPwdEnc, nextHasQuick, existing.id, user.id);
+        return sendJson(res, 200, { ok: true, id: existing.id, action: 'updated' });
+      }
+
+      let defaultGroup = db
+        .prepare('SELECT id FROM device_groups WHERE user_id = ? ORDER BY id ASC LIMIT 1')
+        .get(user.id);
+      if (!defaultGroup) {
+        const gIns = db
+          .prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)')
+          .run(user.id, '我的电脑', now);
+        defaultGroup = { id: Number(gIns.lastInsertRowid) };
+      }
+
+      const ins = db
+        .prepare(
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?)`
+        )
+        .run(
+          user.id,
+          defaultGroup.id,
+          hostname,
+          remoteId,
+          quickPassword ? encryptText(quickPassword) : '',
+          quickPassword ? 1 : 0,
+          osName,
+          hostname,
+          now,
+          now
+        );
+      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid), action: 'registered' });
+    }
+
+    // Lossless merge of guest local devices on login (never overwrites existing cloud entries)
+    if (method === 'POST' && p === '/api/v1/devices/merge-local') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      const body = await readBody(req);
+      const list = Array.isArray(body.devices) ? body.devices.slice(0, 100) : [];
+      const now = new Date().toISOString();
+      let merged = 0;
+      for (const item of list) {
+        const remoteId = String(item?.remoteId || '').replace(/\D/g, '');
+        const name = String(item?.name || '').trim();
+        if (remoteId.length < 6 || !name) continue;
+        const exists = db.prepare('SELECT id FROM devices WHERE user_id = ? AND remote_id = ?').get(user.id, remoteId);
+        if (exists) continue;
+        let groupId = null;
+        const gName = String(item?.groupName || '我的电脑').trim();
+        if (gName) {
+          const existingG = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, gName);
+          if (existingG) {
+            groupId = existingG.id;
+          } else {
+            const insG = db.prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)').run(user.id, gName, now);
+            groupId = Number(insG.lastInsertRowid);
+          }
+        }
+        const pwd = String(item?.quickPassword || '').trim();
+        db.prepare(
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        ).run(
+          user.id,
+          groupId,
+          name,
+          remoteId,
+          pwd ? encryptText(pwd) : '',
+          pwd ? 1 : 0,
+          String(item?.description || ''),
+          String(item?.osName || 'Windows'),
+          name,
+          now,
+          now
+        );
+        merged += 1;
+      }
+      return sendJson(res, 200, { ok: true, merged });
     }
 
     if (method === 'PUT' && /^\/api\/v1\/devices\/\d+$/.test(p)) {
