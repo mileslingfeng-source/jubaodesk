@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ArrowLeftRight, Monitor, UserCog, CheckCircle2, Search, X } from 'lucide-react';
+import { ArrowLeftRight, Monitor, UserCog, CheckCircle2, Search, X, Send } from 'lucide-react';
 import { TitleBar } from './components/TitleBar';
 import { RemoteView, formatDeviceId } from './components/RemoteView';
 import { DevicesView } from './components/DevicesView';
@@ -208,9 +208,23 @@ export default function App() {
             })}
           </nav>
 
-          <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-[11px] text-slate-600 dark:border-white/[0.05] dark:bg-white/[0.02] dark:text-slate-400">
-            <div className="font-semibold text-blue-700 dark:text-slate-300">JubaoDesk 永久免费</div>
-            <div className="mt-1 text-[10px] text-slate-500">无广告 · 不限速 · 全功能开放</div>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => window.jubaodesk.openExternal('https://t.me/jubaodesk')}
+              className="flex w-full items-center justify-between rounded-xl border border-blue-200/90 bg-blue-50/80 px-3 py-2.5 text-left text-[12px] font-semibold text-blue-700 transition-colors hover:bg-blue-100 dark:border-sky-400/25 dark:bg-sky-500/12 dark:text-sky-300 dark:hover:bg-sky-500/20"
+            >
+              <span className="flex items-center gap-2">
+                <Send className="h-3.5 w-3.5 shrink-0" />
+                <span>加入官方交流群</span>
+              </span>
+              <span className="text-[10px] opacity-75">TG ↗</span>
+            </button>
+
+            <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-[11px] text-slate-600 dark:border-white/[0.05] dark:bg-white/[0.02] dark:text-slate-400">
+              <div className="font-semibold text-slate-800 dark:text-slate-300">JubaoDesk 永久免费</div>
+              <div className="mt-1 text-[10px] text-slate-500">无广告 · 不限速 · 全功能开放</div>
+            </div>
           </div>
         </aside>
 

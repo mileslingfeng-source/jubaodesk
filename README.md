@@ -96,6 +96,8 @@ node --experimental-sqlite --test backend/telemetry.test.mjs
 ## Community & Support
 
 - **Official Website & Free Download**: [https://desk.agentsai.top](https://desk.agentsai.top)
+- **Telegram Official Group (官方交流群)**: [https://t.me/jubaodesk](https://t.me/jubaodesk)
+- **Telegram Support (官方客服)**: [@vip8668668](https://t.me/vip8668668)
 - **Bug Reports & Feature Requests**: [GitHub Issues](https://github.com/mileslingfeng-source/jubaodesk/issues)
 - **Security Policy**: See [SECURITY.md](SECURITY.md)
 - **License**: Released under the [MIT License](LICENSE)

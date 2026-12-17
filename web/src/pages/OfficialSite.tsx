@@ -5,10 +5,19 @@ import { InteractiveDotCanvas, MagneticRippleButton, RollingCounter } from '../c
 import { SiteHeader } from '../components/SiteHeader';
 import { SiteShowcase } from '../components/SiteShowcase';
 import { AccordionFaq, DownloadDrawer, WebAuthModal, ProgressToast, type BagItem } from '../components/SiteExtras';
+import {
+  LegalContactModal,
+  type LegalModalType,
+  TG_GROUP_URL,
+  TG_SUPPORT_HANDLE,
+  TG_SUPPORT_URL,
+  GITHUB_REPO_URL,
+} from '../components/LegalContactModals';
 
 export function OfficialSite() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
+  const [legalModal, setLegalModal] = useState<LegalModalType>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [statsLoading, setStatsLoading] = useState(true);
   const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.2.2 (x64)', size: '133.2 MB' }]);
@@ -51,6 +60,7 @@ export function OfficialSite() {
       <SiteHeader
         onOpenDownloadDrawer={() => setDrawerOpen(true)}
         onOpenAuthModal={() => setAuthOpen(true)}
+        onOpenLegal={(t) => setLegalModal(t)}
       />
 
       {/* Full-Width Grand Bright Hero Band */}
@@ -182,15 +192,58 @@ export function OfficialSite() {
       {/* 22. Accordion FAQ */}
       <AccordionFaq />
 
-      {/* Grand Bright Footer (Zero admin links exposed) */}
-      <footer className="border-t border-slate-200 bg-white py-12 text-sm text-slate-500">
-        <div className="mx-auto flex w-full max-w-[1440px] flex-col items-center justify-between gap-4 px-8 sm:flex-row lg:px-14">
-          <div className="flex items-center gap-2.5 font-medium text-slate-600">
-            <ShieldCheck className="h-5 w-5 text-blue-600" />
-            <span>© 2026 JubaoDesk v1.2.2 · 专业、流畅、永久免费的远程控制平台</span>
+      {/* Enterprise Compliance & Community Footer (Zero admin links exposed) */}
+      <footer className="border-t border-slate-200 bg-white pt-14 pb-10 text-sm text-slate-500">
+        <div className="mx-auto w-full max-w-[1440px] px-8 lg:px-14">
+          <div className="grid grid-cols-1 gap-10 pb-10 md:grid-cols-12">
+            <div className="md:col-span-5">
+              <div className="flex items-center gap-2.5 font-extrabold text-slate-900">
+                <ShieldCheck className="h-5 w-5 text-blue-600" />
+                <span>JubaoDesk v1.2.2</span>
+              </div>
+              <p className="mt-3 max-w-md text-xs leading-relaxed text-slate-500">
+                专业、流畅、全用户永久免费的开源远程控制平台。提供 60fps 低延迟远程桌面、一键快捷访问、树状分组设备云同步与端到端加密保护。
+              </p>
+            </div>
+
+            <div className="space-y-2.5 text-xs md:col-span-2">
+              <div className="font-bold text-slate-900">产品与资源</div>
+              <div className="flex flex-col gap-2">
+                <a href="#features" className="hover:text-blue-600">核心特性</a>
+                <a href="#versions" className="hover:text-blue-600">免费下载</a>
+                <a href="#faq" className="hover:text-blue-600">常见问题</a>
+                <a href={GITHUB_REPO_URL} target="_blank" rel="noreferrer" className="hover:text-blue-600">GitHub 开源仓库</a>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 text-xs md:col-span-3">
+              <div className="font-bold text-slate-900">官方社区与客服</div>
+              <div className="flex flex-col gap-2">
+                <a href={TG_GROUP_URL} target="_blank" rel="noreferrer" className="font-medium text-blue-600 hover:underline">
+                  加入 Telegram 官方交流群 (t.me/jubaodesk)
+                </a>
+                <a href={TG_SUPPORT_URL} target="_blank" rel="noreferrer" className="hover:text-blue-600">
+                  Telegram 官方客服：{TG_SUPPORT_HANDLE}
+                </a>
+                <button type="button" onClick={() => setLegalModal('contact')} className="text-left hover:text-blue-600">
+                  联系我们 / 商务与技术支持
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 text-xs md:col-span-2">
+              <div className="font-bold text-slate-900">合规与法律</div>
+              <div className="flex flex-col gap-2">
+                <button type="button" onClick={() => setLegalModal('about')} className="text-left hover:text-blue-600">关于我们</button>
+                <button type="button" onClick={() => setLegalModal('terms')} className="text-left hover:text-blue-600">用户服务协议</button>
+                <button type="button" onClick={() => setLegalModal('privacy')} className="text-left hover:text-blue-600">隐私政策</button>
+              </div>
+            </div>
           </div>
-          <div className="text-xs text-slate-400">
-            MIT Open Source · 端到端加密传输 · 零广告不限速
+
+          <div className="flex flex-col items-center justify-between gap-3 border-t border-slate-100 pt-6 text-xs text-slate-400 sm:flex-row">
+            <span>© 2026 JubaoDesk · MIT Open Source · 端到端加密传输</span>
+            <span>Telegram 客服：{TG_SUPPORT_HANDLE} · 官方交流群：t.me/jubaodesk</span>
           </div>
         </div>
       </footer>
@@ -219,7 +272,13 @@ export function OfficialSite() {
         }}
       />
 
-      <WebAuthModal open={authOpen} onClose={() => setAuthOpen(false)} onToast={showToast} />
+      <WebAuthModal
+        open={authOpen}
+        onClose={() => setAuthOpen(false)}
+        onToast={showToast}
+        onOpenTerms={() => setLegalModal('terms')}
+      />
+      <LegalContactModal type={legalModal} onClose={() => setLegalModal(null)} onToast={showToast} />
       <ProgressToast message={toast} />
     </div>
   );

@@ -6,6 +6,7 @@ import { MagneticRippleButton } from './MotionKit';
 interface Props {
   onOpenDownloadDrawer: () => void;
   onOpenAuthModal: () => void;
+  onOpenLegal: (type: 'about' | 'contact' | 'terms' | 'privacy') => void;
 }
 
 const PRODUCT_ITEMS = [
@@ -15,7 +16,7 @@ const PRODUCT_ITEMS = [
   { icon: Smartphone, title: '多端设备云同步', desc: '一套账号同步所有设备列表、自定义分组与快捷连接' },
 ];
 
-export function SiteHeader({ onOpenDownloadDrawer, onOpenAuthModal }: Props) {
+export function SiteHeader({ onOpenDownloadDrawer, onOpenAuthModal, onOpenLegal }: Props) {
   const [dropOpen, setDropOpen] = useState(false);
 
   return (
@@ -100,6 +101,20 @@ export function SiteHeader({ onOpenDownloadDrawer, onOpenAuthModal }: Props) {
           <a href="#faq" className="nav-hover-link font-semibold text-slate-700 hover:text-blue-600">
             常见问题
           </a>
+          <button
+            type="button"
+            onClick={() => onOpenLegal('about')}
+            className="nav-hover-link font-semibold text-slate-700 hover:text-blue-600"
+          >
+            关于我们
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenLegal('contact')}
+            className="nav-hover-link font-semibold text-slate-700 hover:text-blue-600"
+          >
+            联系我们
+          </button>
         </nav>
 
         {/* Actions */}

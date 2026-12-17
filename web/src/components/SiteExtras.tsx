@@ -193,10 +193,12 @@ export function WebAuthModal({
   open,
   onClose,
   onToast,
+  onOpenTerms,
 }: {
   open: boolean;
   onClose: () => void;
   onToast: (msg: string) => void;
+  onOpenTerms?: () => void;
 }) {
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [username, setUsername] = useState('');
@@ -428,13 +430,16 @@ export function WebAuthModal({
                     />
                     <span>
                       我已阅读并同意{' '}
-                      <a
-                        href="#faq"
-                        onClick={onClose}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          onOpenTerms?.();
+                        }}
                         className="font-medium text-blue-600 hover:underline"
                       >
                         《用户服务协议》
-                      </a>
+                      </button>
                     </span>
                   </label>
                   {mode === 'login' && (
