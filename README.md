@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/jubaodesk.png" alt="JubaoDesk Logo" width="112" height="112" />
+
 # JubaoDesk
 
 **Enterprise-Grade, 100% Free, Open-Source Remote Desktop Control Platform**  

@@ -25,6 +25,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { AdminLogin } from '../components/AdminLogin';
+import { BrandLogo } from '../components/BrandLogo';
 import { AdminPagination, type AdminPaginationMeta } from '../components/AdminPagination';
 import { GrowthAnalyticsPanel, TrafficMonitorPanel, SecurityCenterPanel } from '../components/AdminAnalyticsPanels';
 import { TiltSpotlightCard, RollingCounter } from '../components/MotionKit';
@@ -253,11 +254,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
       <aside className="flex w-68 shrink-0 flex-col justify-between border-r border-slate-200 bg-white p-5">
         <div>
           <div className="flex items-center gap-3 px-2 py-1">
-            <svg width="32" height="32" viewBox="0 0 40 40" fill="none">
-              <rect x="2" y="2" width="36" height="36" rx="10" fill="#2563EB" />
-              <rect x="9" y="10.5" width="22" height="15" rx="3" fill="white" fillOpacity="0.2" stroke="white" strokeWidth="2" />
-              <path d="M16 29.5H24M20 25.5V29.5" stroke="white" strokeWidth="2" strokeLinecap="round" />
-            </svg>
+            <BrandLogo size={34} />
             <div>
               <div className="text-sm font-extrabold text-slate-900">JubaoDesk 总后台</div>
               <div className="text-[11px] font-medium text-emerald-600">v1.2.2 · 全用户免费</div>

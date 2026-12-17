@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { ShieldCheck, Globe, Database, Users, Lock, User, ArrowLeft, ArrowRight } from 'lucide-react';
 import { InteractiveDotCanvas, MagneticRippleButton } from './MotionKit';
+import { BrandLogo } from './BrandLogo';
 
 interface Props {
   onSuccess: (token: string) => void;
@@ -49,12 +50,9 @@ export function AdminLogin({ onSuccess, onBackHome }: Props) {
 
         <div className="relative z-10 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <svg width="36" height="36" viewBox="0 0 40 40" fill="none">
-              <rect x="2" y="2" width="36" height="36" rx="10" fill="white" fillOpacity="0.16" stroke="white" strokeOpacity="0.35" />
-              <rect x="9" y="10.5" width="22" height="15" rx="3" fill="white" fillOpacity="0.18" stroke="white" strokeWidth="2" />
-              <path d="M16 29.5H24M20 25.5V29.5" stroke="white" strokeWidth="2" strokeLinecap="round" />
-              <path d="M14.5 15.5L18.5 18L14.5 20.5" stroke="#BAE6FD" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/95 p-1 shadow-sm">
+              <BrandLogo size={32} />
+            </span>
             <div>
               <div className="text-lg font-extrabold tracking-tight">JubaoDesk Console</div>
               <div className="text-xs text-blue-100">全局运营与安全审计总后台 · v1.2.2</div>
