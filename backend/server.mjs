@@ -336,7 +336,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         latestVersion: '1.2.2',
         minSupportedVersion: '1.2.0',
-        downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/your-org/jubaodesk/releases/latest',
+        downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
           '接入 AnyMail Cloud v2.3 真邮箱验证码注册与找回密码全流程',

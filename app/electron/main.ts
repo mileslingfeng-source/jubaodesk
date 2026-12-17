@@ -238,7 +238,7 @@ ipcMain.handle('app:check-update', async () => {
     currentVersion,
     latestVersion: latest,
     hasUpdate,
-    downloadUrl: res.data.downloadUrl || 'https://github.com/your-org/jubaodesk/releases/latest',
+    downloadUrl: res.data.downloadUrl || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
     releaseNotes: res.data.releaseNotes || [],
     message: hasUpdate ? `发现新版本 v${latest}` : `当前 v${currentVersion} 已是最新版本`,
   };
