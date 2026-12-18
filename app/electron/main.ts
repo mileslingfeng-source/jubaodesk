@@ -23,6 +23,11 @@ let tray: Tray | null = null;
 let isQuitting = false;
 type PersistedUser = { id: number; username: string; email: string; role: string; avatarColor: string };
 
+// Set explicit Windows AppUserModelId so Taskbar pins & notifications bind to JubaoDesk brand icon
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.jubaodesk.desktop');
+}
+
 // Enforce single desktop instance (TeamViewer / ToDesk standard — prevent duplicate tray & config race)
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -169,6 +174,8 @@ async function mergeLocalDevicesToCloud(token: string): Promise<void> {
 }
 
 function createWindow() {
+  const iconPath = resolveAppIconPath();
+  const winIcon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined;
   mainWindow = new BrowserWindow({
     width: 1160,
     height: 750,
@@ -178,7 +185,7 @@ function createWindow() {
     backgroundColor: '#F3F6FB',
     show: false,
     title: 'JubaoDesk 远程控制',
-    icon: path.resolve(__dirname, '../../assets/jubaodesk.ico'),
+    icon: winIcon || iconPath,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -222,7 +229,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.5.0');
+  desktopTelemetry.init(app.getVersion() || '1.5.1');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -302,7 +309,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.5.0',
+    version: app.getVersion() || '1.5.1',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -316,7 +323,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.5.0';
+  const currentVersion = app.getVersion() || '1.5.1';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
