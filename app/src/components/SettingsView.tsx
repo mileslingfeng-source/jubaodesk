@@ -42,6 +42,8 @@ const DEFAULT_PREFS: AppPreferences = {
   allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
+  viewStyle: 'adaptive',
+  startFullscreen: true,
   fpsLimit: 60,
   codecPreference: 'vp9',
   proxyMode: 'none',
@@ -412,6 +414,37 @@ export function SettingsView({
 
             {section === 'remote' && (
               <>
+                <SettingRow
+                  title="画面缩放模式"
+                  description="自适应铺满将自动等比缩放远程桌面以填满当前屏幕，彻底消除四周黑边"
+                  control={
+                    <select
+                      value={prefs.viewStyle}
+                      disabled={saving}
+                      onChange={(e) => {
+                        const v = e.target.value as AppPreferences['viewStyle'];
+                        patchPref('viewStyle', v, v === 'adaptive' ? '已设为自适应铺满屏幕' : '已设为原始 1:1 比例');
+                      }}
+                      className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[12.5px] font-medium text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
+                    >
+                      <option value="adaptive">自适应铺满全屏（推荐）</option>
+                      <option value="original">原始 1:1 像素比例</option>
+                    </select>
+                  }
+                />
+                <SettingRow
+                  title="连接时自动进入真全屏"
+                  description="建立远程控制后自动隐藏顶部系统标题栏，沉浸式全屏操控（按顶部悬浮条或快捷键可随时退出）"
+                  control={
+                    <Toggle
+                      checked={prefs.startFullscreen}
+                      disabled={saving}
+                      onChange={(v) =>
+                        patchPref('startFullscreen', v, v ? '已开启连接时自动真全屏' : '已切换为窗口最大化模式')
+                      }
+                    />
+                  }
+                />
                 <SettingRow
                   title="远程画面显示质量"
                   description="根据当前网络带宽选择清晰度与帧率的平衡策略"

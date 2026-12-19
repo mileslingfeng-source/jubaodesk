@@ -58,6 +58,8 @@ export interface AppPreferences {
   allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
+  viewStyle: 'adaptive' | 'original';
+  startFullscreen: boolean;
   fpsLimit: 30 | 60 | 120;
   codecPreference: 'vp9' | 'av1' | 'h264';
   proxyMode: 'none' | 'system' | 'socks5';
@@ -80,6 +82,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   allowedIds: '',
   directLanAccess: false,
   displayQuality: 'auto',
+  viewStyle: 'adaptive',
+  startFullscreen: true,
   fpsLimit: 60,
   codecPreference: 'vp9',
   proxyMode: 'none',
@@ -173,6 +177,8 @@ export function getPreferences(store?: PersistedStore): AppPreferences {
     allowedIds: sanitizeWhitelist(String(p.allowedIds || '')),
     directLanAccess: Boolean(p.directLanAccess),
     displayQuality: p.displayQuality === 'best' || p.displayQuality === 'speed' ? p.displayQuality : 'auto',
+    viewStyle: p.viewStyle === 'original' ? 'original' : 'adaptive',
+    startFullscreen: typeof p.startFullscreen === 'boolean' ? p.startFullscreen : true,
     fpsLimit: p.fpsLimit === 30 || p.fpsLimit === 120 ? p.fpsLimit : 60,
     codecPreference: p.codecPreference === 'av1' || p.codecPreference === 'h264' ? p.codecPreference : 'vp9',
     proxyMode: p.proxyMode === 'system' || p.proxyMode === 'socks5' ? p.proxyMode : 'none',
@@ -271,6 +277,7 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     `hide-tray = 'Y'`,
     `direct-server = '${prefs.directLanAccess ? 'Y' : 'N'}'`,
     `image-quality = '${quality}'`,
+    `view_style = '${prefs.viewStyle}'`,
     `custom-fps = '${prefs.fpsLimit}'`,
     `lock-after-session-end = '${prefs.lockAfterSessionEnd ? 'Y' : 'N'}'`,
     `enable-keyboard = '${viewOnly ? 'N' : 'Y'}'`,
@@ -302,6 +309,7 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
         !existing.includes(`approve-mode = '${approveMode}'`) ||
         !existing.includes(`hide-cm = 'Y'`) ||
         !existing.includes(`hide-tray = 'Y'`) ||
+        !existing.includes(`view_style = '${prefs.viewStyle}'`) ||
         !existing.includes(`use-texture-render = 'N'`)
       ) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -310,6 +318,86 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     } catch {
       // non-admin silent skip
     }
+  }
+  syncAllPeerDisplayConfigs(prefs);
+}
+
+function patchTomlDisplayConfig(filePath: string, prefs: AppPreferences, isPeerFile: boolean): void {
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    let text = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '';
+
+    if (isPeerFile) {
+      if (/^view_style\s*=/m.test(text)) {
+        text = text.replace(/^view_style\s*=\s*['"][^'"]*['"]/m, `view_style = '${prefs.viewStyle}'`);
+      } else {
+        text = `view_style = '${prefs.viewStyle}'\n${text}`;
+      }
+      if (/^collapse_toolbar\s*=/m.test(text)) {
+        text = text.replace(/^collapse_toolbar\s*=\s*['"][^'"]*['"]/m, `collapse_toolbar = 'Y'`);
+      } else if (/^\[options\]/m.test(text)) {
+        text = text.replace(/^\[options\]/m, `[options]\ncollapse_toolbar = 'Y'`);
+      } else {
+        text += `\n[options]\ncollapse_toolbar = 'Y'\n`;
+      }
+    }
+
+    const fsBool = prefs.startFullscreen ? 'true' : 'false';
+    const wmRegex = /^wm_RemoteDesktop\s*=\s*'(\{[^'\n]*\})'/m;
+    if (wmRegex.test(text)) {
+      text = text.replace(wmRegex, (_m, jsonStr) => {
+        try {
+          const obj = JSON.parse(jsonStr) as Record<string, unknown>;
+          obj.isFullscreen = prefs.startFullscreen;
+          obj.isMaximized = true;
+          return `wm_RemoteDesktop = '${JSON.stringify(obj)}'`;
+        } catch {
+          return `wm_RemoteDesktop = '{"width":1920.0,"height":1080.0,"offsetWidth":0.0,"offsetHeight":0.0,"isMaximized":true,"isFullscreen":${fsBool}}'`;
+        }
+      });
+    } else if (/^\[ui_flutter\]/m.test(text)) {
+      text = text.replace(
+        /^\[ui_flutter\]/m,
+        `[ui_flutter]\nwm_RemoteDesktop = '{"width":1920.0,"height":1080.0,"offsetWidth":0.0,"offsetHeight":0.0,"isMaximized":true,"isFullscreen":${fsBool}}'`
+      );
+    } else {
+      text += `\n[ui_flutter]\nwm_RemoteDesktop = '{"width":1920.0,"height":1080.0,"offsetWidth":0.0,"offsetHeight":0.0,"isMaximized":true,"isFullscreen":${fsBool}}'\n`;
+    }
+
+    fs.writeFileSync(filePath, text, 'utf-8');
+  } catch {
+    // non-fatal
+  }
+}
+
+export function syncAllPeerDisplayConfigs(prefs?: AppPreferences): void {
+  const p = prefs || getPreferences();
+  const baseDir = path.join(process.env.APPDATA || '', 'RustDesk', 'config');
+  if (!baseDir) return;
+  patchTomlDisplayConfig(path.join(baseDir, 'RustDesk_local.toml'), p, false);
+  const peersDir = path.join(baseDir, 'peers');
+  try {
+    if (fs.existsSync(peersDir)) {
+      for (const fn of fs.readdirSync(peersDir)) {
+        if (fn.endsWith('.toml')) {
+          patchTomlDisplayConfig(path.join(peersDir, fn), p, true);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function syncPeerDisplayConfig(remoteId: string): void {
+  const p = getPreferences();
+  const baseDir = path.join(process.env.APPDATA || '', 'RustDesk', 'config');
+  if (!baseDir) return;
+  patchTomlDisplayConfig(path.join(baseDir, 'RustDesk_local.toml'), p, false);
+  const cleanId = remoteId.replace(/\D/g, '');
+  if (cleanId.length >= 6) {
+    patchTomlDisplayConfig(path.join(baseDir, 'peers', `${cleanId}.toml`), p, true);
   }
 }
 
@@ -416,6 +504,9 @@ export function launchRemoteSession(
     args.push('--password', password.trim());
   }
 
+  // Ensure adaptive full-screen & scale mode are applied before launching remote viewer
+  syncPeerDisplayConfig(cleanId);
+
   try {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
     const sessionPid = child.pid;
@@ -500,7 +591,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.6.0 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.6.1 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

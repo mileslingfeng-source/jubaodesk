@@ -93,6 +93,8 @@ export interface AppPreferences {
   allowedIds: string;
   directLanAccess: boolean;
   displayQuality: 'auto' | 'best' | 'speed';
+  viewStyle: 'adaptive' | 'original';
+  startFullscreen: boolean;
   fpsLimit: 30 | 60 | 120;
   codecPreference: 'vp9' | 'av1' | 'h264';
   proxyMode: 'none' | 'system' | 'socks5';
