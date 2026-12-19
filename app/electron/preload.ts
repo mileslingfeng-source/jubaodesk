@@ -54,6 +54,15 @@ const api = {
   quitApp: () => ipcRenderer.invoke('app:quit'),
   captureTelemetry: (payload: Record<string, unknown>) => ipcRenderer.invoke('telemetry:capture', payload),
   addBreadcrumb: (category: string, message: string) => ipcRenderer.invoke('telemetry:breadcrumb', category, message),
+  hudGetState: () => ipcRenderer.invoke('hud:get-state'),
+  hudSetCollapsed: (collapsed: boolean) => ipcRenderer.invoke('hud:set-collapsed', collapsed),
+  hudShowMain: () => ipcRenderer.invoke('hud:show-main'),
+  hudDisconnect: () => ipcRenderer.invoke('hud:disconnect'),
+  onHudState: (cb: (state: unknown) => void) => {
+    const listener = (_e: unknown, state: unknown) => cb(state);
+    ipcRenderer.on('hud:state', listener);
+    return () => ipcRenderer.removeListener('hud:state', listener);
+  },
 };
 
 contextBridge.exposeInMainWorld('jubaodesk', api);

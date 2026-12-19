@@ -57,6 +57,13 @@ export interface ConnectionReportRow {
   created_at: string;
 }
 
+export interface ActiveRemoteHudState {
+  remoteId: string;
+  alias: string;
+  mode: 'desktop' | 'file' | 'view';
+  startedAt: number;
+}
+
 export interface DeviceGroup {
   id: number;
   name: string;
@@ -228,6 +235,11 @@ declare global {
       quitApp: () => Promise<void>;
       captureTelemetry?: (payload: Record<string, unknown>) => Promise<boolean>;
       addBreadcrumb?: (category: string, message: string) => Promise<boolean>;
+      hudGetState: () => Promise<ActiveRemoteHudState | null>;
+      hudSetCollapsed: (collapsed: boolean) => Promise<boolean>;
+      hudShowMain: () => Promise<boolean>;
+      hudDisconnect: () => Promise<boolean>;
+      onHudState?: (cb: (state: ActiveRemoteHudState) => void) => () => void;
     };
   }
 }

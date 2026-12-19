@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, clipboard, Tray, Menu, nativeImage, shell, powerMonitor } from 'electron';
+import { app, BrowserWindow, ipcMain, clipboard, Tray, Menu, nativeImage, shell, powerMonitor, screen } from 'electron';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -19,9 +19,90 @@ import {
 import { desktopTelemetry } from './telemetry';
 
 let mainWindow: BrowserWindow | null = null;
+let hudWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 type PersistedUser = { id: number; username: string; email: string; role: string; avatarColor: string };
+type ActiveHudSession = {
+  remoteId: string;
+  alias: string;
+  mode: 'desktop' | 'file' | 'view';
+  startedAt: number;
+  pid?: number;
+};
+let activeHudSession: ActiveHudSession | null = null;
+const HUD_EXPANDED_W = 342;
+const HUD_COLLAPSED_W = 40;
+const HUD_HEIGHT = 108;
+const HUD_BOTTOM_MARGIN = 26;
+
+function positionHudWindow(collapsed: boolean): void {
+  if (!hudWindow || hudWindow.isDestroyed()) return;
+  const wa = screen.getPrimaryDisplay().workArea;
+  const w = collapsed ? HUD_COLLAPSED_W : HUD_EXPANDED_W;
+  const x = wa.x + wa.width - w;
+  const y = wa.y + wa.height - HUD_HEIGHT - HUD_BOTTOM_MARGIN;
+  hudWindow.setBounds({ x, y, width: w, height: HUD_HEIGHT }, false);
+}
+
+function closeSessionHud(): void {
+  activeHudSession = null;
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    hudWindow.close();
+  }
+  hudWindow = null;
+}
+
+function openSessionHud(session: ActiveHudSession): void {
+  activeHudSession = session;
+  const payload = {
+    remoteId: session.remoteId,
+    alias: session.alias,
+    mode: session.mode,
+    startedAt: session.startedAt,
+  };
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    positionHudWindow(false);
+    hudWindow.webContents.send('hud:state', payload);
+    hudWindow.showInactive();
+    return;
+  }
+  const wa = screen.getPrimaryDisplay().workArea;
+  hudWindow = new BrowserWindow({
+    width: HUD_EXPANDED_W,
+    height: HUD_HEIGHT,
+    x: wa.x + wa.width - HUD_EXPANDED_W,
+    y: wa.y + wa.height - HUD_HEIGHT - HUD_BOTTOM_MARGIN,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  hudWindow.setAlwaysOnTop(true, 'screen-saver');
+  hudWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  hudWindow.once('ready-to-show', () => {
+    positionHudWindow(false);
+    hudWindow?.showInactive();
+    hudWindow?.webContents.send('hud:state', payload);
+  });
+  hudWindow.on('closed', () => {
+    hudWindow = null;
+  });
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) hudWindow.loadURL(`${devUrl}#session-hud`);
+  else hudWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'session-hud' });
+}
 
 // Set explicit Windows AppUserModelId so Taskbar pins & notifications bind to JubaoDesk brand icon
 if (process.platform === 'win32') {
@@ -80,7 +161,19 @@ function setupTray(): void {
         ? recent.map((h) => ({
             label: `${h.alias || h.id} (${h.id})`,
             click: () => {
-              launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id);
+              const startedAt = Date.now();
+              const res = launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id, () => {
+                if (activeHudSession && activeHudSession.startedAt === startedAt) closeSessionHud();
+              });
+              if (res.ok) {
+                openSessionHud({
+                  remoteId: h.id,
+                  alias: h.alias || `设备 ${h.id.slice(-4)}`,
+                  mode: h.mode || 'desktop',
+                  startedAt,
+                  pid: res.pid,
+                });
+              }
             },
           }))
         : [{ label: '暂无最近连接记录', enabled: false }];
@@ -229,7 +322,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.5.1');
+  desktopTelemetry.init(app.getVersion() || '1.6.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -257,6 +350,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  closeSessionHud();
 });
 
 app.on('window-all-closed', () => {
@@ -309,7 +403,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.5.1',
+    version: app.getVersion() || '1.6.0',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -323,7 +417,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.5.1';
+  const currentVersion = app.getVersion() || '1.6.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -445,7 +539,12 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
 
 ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
   const localId = await getDeviceId();
+  const cleanId = payload.id.replace(/\D/g, '');
+  const startedAt = Date.now();
   const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias, localId, async () => {
+    if (activeHudSession && activeHudSession.startedAt === startedAt) {
+      closeSessionHud();
+    }
     const curStore = loadStore();
     const prefs = getPreferences(curStore);
     if (prefs.refreshPwdAfterSession && (!curStore.quickAccessEnabled || !curStore.fixedPassword)) {
@@ -456,8 +555,50 @@ ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'deskto
       mainWindow?.webContents.send('engine:password-rotated', nextPwd);
     }
   });
-  if (res.ok && rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
+  if (res.ok) {
+    openSessionHud({
+      remoteId: cleanId,
+      alias: payload.alias || `设备 ${cleanId.slice(-4)}`,
+      mode: payload.mode,
+      startedAt,
+      pid: res.pid,
+    });
+    if (rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
+  }
   return { ...res, history: loadStore().history };
+});
+
+ipcMain.handle('hud:get-state', () => {
+  if (!activeHudSession) return null;
+  return {
+    remoteId: activeHudSession.remoteId,
+    alias: activeHudSession.alias,
+    mode: activeHudSession.mode,
+    startedAt: activeHudSession.startedAt,
+  };
+});
+
+ipcMain.handle('hud:set-collapsed', (_e, collapsed: boolean) => {
+  positionHudWindow(Boolean(collapsed));
+  return true;
+});
+
+ipcMain.handle('hud:show-main', () => {
+  showMainWindow();
+  return true;
+});
+
+ipcMain.handle('hud:disconnect', () => {
+  const pid = activeHudSession?.pid;
+  closeSessionHud();
+  if (pid) {
+    try {
+      process.kill(pid);
+    } catch {
+      // already exited
+    }
+  }
+  return true;
 });
 
 // ============ AUTH ============

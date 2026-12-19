@@ -71,8 +71,8 @@ function fingerprintOf(type: string, stack: string, msg: string): string {
 
 class DesktopTelemetry {
   private enabled = String(process.env.TELEMETRY_ENABLED ?? 'true').toLowerCase() !== 'false';
-  private version = '1.5.1';
-  private buildSha = process.env.BUILD_SHA || 'desktop-1.5.1';
+  private version = '1.6.0';
+  private buildSha = process.env.BUILD_SHA || 'desktop-1.6.0';
   private breadcrumbs: unknown[] = [];
   private queue: Record<string, unknown>[] = [];
   private fpMap = new Map<string, { count: number; suppressed: number; resetAt: number }>();
@@ -81,7 +81,7 @@ class DesktopTelemetry {
   private flushing = false;
   private timer: NodeJS.Timeout | null = null;
 
-  init(version = '1.5.1'): void {
+  init(version = '1.6.0'): void {
     this.version = version;
     if (!this.enabled) return;
     if (!this.timer) {

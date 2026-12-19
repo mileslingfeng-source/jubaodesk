@@ -267,6 +267,8 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     `key = '${INTERNAL_NODE.publicKey}'`,
     `verification-method = 'use-permanent-password'`,
     `approve-mode = '${approveMode}'`,
+    `hide-cm = 'Y'`,
+    `hide-tray = 'Y'`,
     `direct-server = '${prefs.directLanAccess ? 'Y' : 'N'}'`,
     `image-quality = '${quality}'`,
     `custom-fps = '${prefs.fpsLimit}'`,
@@ -298,6 +300,8 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
         forceWrite ||
         !existing.includes(`custom-rendezvous-server = '${INTERNAL_NODE.hostIp}'`) ||
         !existing.includes(`approve-mode = '${approveMode}'`) ||
+        !existing.includes(`hide-cm = 'Y'`) ||
+        !existing.includes(`hide-tray = 'Y'`) ||
         !existing.includes(`use-texture-render = 'N'`)
       ) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -390,7 +394,7 @@ export function launchRemoteSession(
   alias?: string,
   localDeviceId?: string,
   onSessionEnded?: () => void
-): { ok: boolean; error?: string } {
+): { ok: boolean; error?: string; pid?: number } {
   const exe = findEngineExe();
   if (!exe) return { ok: false, error: '未检测到本地远控核心，请重新安装程序' };
   const cleanId = remoteId.replace(/\D/g, '');
@@ -414,6 +418,29 @@ export function launchRemoteSession(
 
   try {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    const sessionPid = child.pid;
+    if (process.platform === 'win32' && sessionPid) {
+      // Quietly sanitize window title on the spawned remote viewer so it never shows third-party branding
+      const safeTitle = `JubaoDesk 远程控制 - ${(alias || cleanId).replace(/'/g, '')}`;
+      const psScript = [
+        `$sig = '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowTextW(IntPtr hWnd, string lpString);'`,
+        `$u = Add-Type -MemberDefinition $sig -Name 'JbWin' -Namespace 'Win32' -PassThru`,
+        `for ($i = 0; $i -lt 25; $i++) {`,
+        `  Start-Sleep -Milliseconds 400`,
+        `  $p = Get-Process -Id ${sessionPid} -ErrorAction SilentlyContinue`,
+        `  if (-not $p) { break }`,
+        `  if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -match 'RustDesk') {`,
+        `    [void]$u::SetWindowTextW($p.MainWindowHandle, '${safeTitle}')`,
+        `  }`,
+        `}`,
+      ].join('; ');
+      const renamer = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      renamer.unref();
+    }
     if (onSessionEnded) {
       child.once('exit', () => {
         try {
@@ -450,7 +477,7 @@ export function launchRemoteSession(
       body: { sourceDeviceId: cleanLocal, targetDeviceId: cleanId, targetName: alias || '', mode },
     }).catch(() => {});
 
-    return { ok: true };
+    return { ok: true, pid: sessionPid };
   } catch (err) {
     return { ok: false, error: String(err) };
   }
@@ -473,7 +500,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.5.1 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.6.0 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

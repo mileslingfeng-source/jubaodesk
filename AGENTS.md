@@ -13,3 +13,5 @@
 5. **Dark-Mode & Form Contrast Guardrail**:
    - Never combine light solid backgrounds (`bg-white`, `bg-blue-50`, `bg-slate-50`) with `dark:bg-gradient-to-*` without also resetting `dark:bg-[#...]` or `dark:bg-transparent` — in Tailwind v4, semi-transparent dark gradients sit on top of the light `background-color` and cause unreadable white-on-white states.
    - Always place OTP "获取验证码" buttons on the right side of the 6-digit verification code input row (never inside the email input row).
+6. **Brand Purity & Zero Third-Party Leakage**:
+   - Never surface any third-party engine name (`RustDesk`), logo, tray icon, connection manager popup, or extra desktop shortcut to end users. Keep `hide-cm = 'Y'` and `hide-tray = 'Y'` active, patch embedded engine PE icon/metadata + `icon.svg` with JubaoDesk branding, and use JubaoDesk's own bottom-right edge-docking `SessionHud`.
