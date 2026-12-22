@@ -126,6 +126,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS device_auth_hashes (
     remote_id TEXT PRIMARY KEY,
     pwd_hash TEXT NOT NULL,
+    host_secret_hash TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
   );
 `);
@@ -136,6 +137,7 @@ for (const sql of [
   'ALTER TABLE email_verifications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1',
   'ALTER TABLE devices ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0',
+  "ALTER TABLE device_auth_hashes ADD COLUMN host_secret_hash TEXT NOT NULL DEFAULT ''",
 ]) {
   try {
     db.exec(sql);

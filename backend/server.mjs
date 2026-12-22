@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.7.0',
-  buildSha: process.env.BUILD_SHA || 'prod-1.7.0',
+  version: '1.7.1',
+  buildSha: process.env.BUILD_SHA || 'prod-1.7.1',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -99,6 +99,35 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MB DoS guard
 const DEVICE_ONLINE_TTL_MS = 90 * 1000;
 const geoCache = new Map();
 const loginFailMap = new Map(); // key -> { count, resetAt }
+const verifyFailMap = new Map(); // key -> { count, resetAt }
+const VERIFY_MAX_FAILS = 8;
+const VERIFY_WINDOW_MS = 10 * 60 * 1000;
+
+function checkVerifyRateLimit(ip, remoteId) {
+  const key = `${ip}:${String(remoteId || '')}`;
+  const now = Date.now();
+  const entry = verifyFailMap.get(key);
+  if (!entry || entry.resetAt <= now) return { limited: false };
+  if (entry.count >= VERIFY_MAX_FAILS) {
+    return { limited: true, retryAfter: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { limited: false };
+}
+
+function recordVerifyFailure(ip, remoteId) {
+  const key = `${ip}:${String(remoteId || '')}`;
+  const now = Date.now();
+  const entry = verifyFailMap.get(key);
+  if (!entry || entry.resetAt <= now) {
+    verifyFailMap.set(key, { count: 1, resetAt: now + VERIFY_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearVerifyFailure(ip, remoteId) {
+  verifyFailMap.delete(`${ip}:${String(remoteId || '')}`);
+}
 
 function checkLoginRateLimit(ip, account) {
   const key = `${ip}:${String(account || '').toLowerCase()}`;
@@ -388,8 +417,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
       recordDownloadEvent(db, {
-        version: body.version || '1.7.0',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.7.0-x64.exe',
+        version: body.version || '1.7.1',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.7.1-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -444,14 +473,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.7.0', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.7.1', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.7.0',
-        minSupportedVersion: '1.7.0',
+        latestVersion: '1.7.1',
+        minSupportedVersion: '1.7.1',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -941,22 +970,44 @@ const server = http.createServer(async (req, res) => {
       const hostname = String(body.hostname || '').trim();
       const osName = String(body.osName || '').trim();
       const passwordHash = String(body.passwordHash || '').trim();
+      const hostSecret = String(body.hostSecret || '').trim();
+      const hostSecretHash = hostSecret.length >= 16 ? crypto.createHash('sha256').update(hostSecret).digest('hex') : '';
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
       recordInstallHeartbeat(db, {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.7.0'),
+        appVersion: String(body.version || '1.7.1'),
         ip,
         geo,
       });
       if (/^[a-f0-9]{64}$/i.test(passwordHash)) {
-        db.prepare(
-          `INSERT INTO device_auth_hashes (remote_id, pwd_hash, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(remote_id) DO UPDATE SET pwd_hash = excluded.pwd_hash, updated_at = excluded.updated_at`
-        ).run(remoteId, passwordHash.toLowerCase(), now);
+        const existingHashRow = db
+          .prepare('SELECT host_secret_hash FROM device_auth_hashes WHERE remote_id = ?')
+          .get(remoteId);
+        const authedUser = getAuthUser(req);
+        const ownsDevice = authedUser
+          ? Boolean(db.prepare('SELECT id FROM devices WHERE user_id = ? AND remote_id = ?').get(authedUser.id, remoteId))
+          : false;
+        let canUpdateHash = false;
+        if (!existingHashRow || !existingHashRow.host_secret_hash) {
+          canUpdateHash = true;
+        } else if (hostSecretHash) {
+          const a = Buffer.from(existingHashRow.host_secret_hash, 'utf8');
+          const b = Buffer.from(hostSecretHash, 'utf8');
+          canUpdateHash = a.length === b.length && crypto.timingSafeEqual(a, b);
+        }
+        if (canUpdateHash || ownsDevice) {
+          db.prepare(
+            `INSERT INTO device_auth_hashes (remote_id, pwd_hash, host_secret_hash, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(remote_id) DO UPDATE SET
+               pwd_hash = excluded.pwd_hash,
+               host_secret_hash = CASE WHEN excluded.host_secret_hash != '' THEN excluded.host_secret_hash ELSE device_auth_hashes.host_secret_hash END,
+               updated_at = excluded.updated_at`
+          ).run(remoteId, passwordHash.toLowerCase(), hostSecretHash, now);
+        }
       }
       db.prepare(
         `UPDATE devices
@@ -969,13 +1020,34 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, time: now });
     }
 
-    // Pre-connect password verification (validates BEFORE opening remote viewer window)
+    // Pre-connect password verification (rate-limited + constant-time compare, validates BEFORE opening remote viewer)
     if (method === 'POST' && p === '/api/v1/devices/verify-password') {
       const body = await readBody(req);
       const remoteId = String(body.remoteId || '').replace(/\D/g, '');
       const passwordHash = String(body.passwordHash || '').trim().toLowerCase();
       if (remoteId.length < 6 || !/^[a-f0-9]{64}$/.test(passwordHash)) {
         return sendJson(res, 400, { ok: false, verified: false, message: '请输入有效的设备 ID 与访问密码' });
+      }
+      const ip = getClientIp(req);
+      const rl = checkVerifyRateLimit(ip, remoteId);
+      if (rl.limited) {
+        recordSecurityEvent(db, {
+          eventType: 'VERIFY_BRUTE_FORCE',
+          severity: 'high',
+          ip,
+          country: String(req.headers['cf-ipcountry'] || '未知'),
+          path: p,
+          userAgent: req.headers['user-agent'] || '',
+          action: 'rate_limited',
+          detail: `Remote password brute-force blocked for target ${remoteId}`,
+        });
+        return sendJson(res, 429, {
+          ok: false,
+          verified: false,
+          code: 'VERIFY_RATE_LIMITED',
+          message: `密码尝试次数过多，请 ${Math.ceil(rl.retryAfter / 60)} 分钟后再试`,
+          retryAfter: rl.retryAfter,
+        });
       }
       const row = db.prepare('SELECT pwd_hash FROM device_auth_hashes WHERE remote_id = ?').get(remoteId);
       if (!row) {
@@ -985,6 +1057,7 @@ const server = http.createServer(async (req, res) => {
       const b = Buffer.from(passwordHash, 'utf8');
       const matched = a.length === b.length && crypto.timingSafeEqual(a, b);
       if (!matched) {
+        recordVerifyFailure(ip, remoteId);
         return sendJson(res, 200, {
           ok: true,
           verified: false,
@@ -992,6 +1065,7 @@ const server = http.createServer(async (req, res) => {
           message: '访问密码错误，请核对对方密码后重试',
         });
       }
+      clearVerifyFailure(ip, remoteId);
       return sendJson(res, 200, { ok: true, verified: true });
     }
 

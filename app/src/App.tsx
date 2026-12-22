@@ -38,7 +38,7 @@ export default function App() {
   const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.7.0');
+  const [appVersion, setAppVersion] = useState('1.7.1');
 
   useEffect(() => {
     window.jubaodesk
@@ -110,8 +110,15 @@ export default function App() {
       const r = await window.jubaodesk.readyCheck();
       setData((prev) => (prev ? { ...prev, ready: r.ready } : prev));
     }, 15000);
-    return () => clearInterval(timer);
-  }, [loadBootstrap]);
+    const offPwd = window.jubaodesk.onPasswordRotated?.((nextPwd) => {
+      setData((prev) => (prev ? { ...prev, tempPassword: nextPwd } : prev));
+      showToast('会话已结束，随机访问密码已自动刷新');
+    });
+    return () => {
+      clearInterval(timer);
+      if (typeof offPwd === 'function') offPwd();
+    };
+  }, [loadBootstrap, showToast]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

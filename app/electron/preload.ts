@@ -63,6 +63,11 @@ const api = {
     ipcRenderer.on('hud:state', listener);
     return () => ipcRenderer.removeListener('hud:state', listener);
   },
+  onPasswordRotated: (cb: (nextPwd: string) => void) => {
+    const listener = (_e: unknown, nextPwd: string) => cb(nextPwd);
+    ipcRenderer.on('engine:password-rotated', listener);
+    return () => ipcRenderer.removeListener('engine:password-rotated', listener);
+  },
 };
 
 contextBridge.exposeInMainWorld('jubaodesk', api);

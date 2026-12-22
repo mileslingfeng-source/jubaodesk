@@ -242,6 +242,7 @@ declare global {
       hudShowMain: () => Promise<boolean>;
       hudDisconnect: () => Promise<boolean>;
       onHudState?: (cb: (state: ActiveRemoteHudState) => void) => () => void;
+      onPasswordRotated?: (cb: (nextPwd: string) => void) => () => void;
     };
   }
 }

@@ -99,6 +99,7 @@ export interface PersistedStore {
   tempPassword: string;
   quickAccessEnabled: boolean;
   fixedPassword: string;
+  hostSecret?: string;
   history: SessionRecord[];
   localDevices: LocalDevice[];
   localGroups: string[];
@@ -206,6 +207,7 @@ export function loadStore(): PersistedStore {
         tempPassword: parsed.tempPassword || generateRandomPassword(len),
         quickAccessEnabled: Boolean(parsed.quickAccessEnabled),
         fixedPassword: unprotectSecret(parsed.fixedPassword),
+        hostSecret: unprotectSecret(parsed.hostSecret) || crypto.randomBytes(24).toString('hex'),
         history: Array.isArray(parsed.history) ? parsed.history : [],
         localDevices: Array.isArray(parsed.localDevices)
           ? parsed.localDevices.map((d) => ({ ...d, quickPassword: unprotectSecret(d.quickPassword) }))
@@ -223,6 +225,7 @@ export function loadStore(): PersistedStore {
     tempPassword: generateRandomPassword(8),
     quickAccessEnabled: false,
     fixedPassword: '',
+    hostSecret: crypto.randomBytes(24).toString('hex'),
     history: [],
     localDevices: [],
     localGroups: ['我的电脑', '办公设备'],
@@ -237,6 +240,7 @@ export function saveStore(store: PersistedStore): void {
   const encrypted: PersistedStore = {
     ...store,
     fixedPassword: protectSecret(store.fixedPassword) || '',
+    hostSecret: protectSecret(store.hostSecret || crypto.randomBytes(24).toString('hex')),
     authToken: protectSecret(store.authToken),
     localDevices: (store.localDevices || []).map((d) => ({
       ...d,
@@ -516,21 +520,23 @@ export function launchRemoteSession(
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
     const sessionPid = child.pid;
     if (process.platform === 'win32' && sessionPid) {
-      // Quietly sanitize window title on the spawned remote viewer so it never shows third-party branding
-      const safeTitle = `JubaoDesk 远程控制 - ${(alias || cleanId).replace(/'/g, '')}`;
+      // Quietly sanitize window title using Base64 EncodedCommand (immune to shell/PS injection)
+      const cleanAlias = String(alias || cleanId).replace(/[^\p{L}\p{N}\s._-]/gu, '').trim().slice(0, 48) || cleanId;
+      const safeTitle = `JubaoDesk 远程控制 - ${cleanAlias}`;
       const psScript = [
         `$sig = '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowTextW(IntPtr hWnd, string lpString);'`,
         `$u = Add-Type -MemberDefinition $sig -Name 'JbWin' -Namespace 'Win32' -PassThru`,
         `for ($i = 0; $i -lt 25; $i++) {`,
         `  Start-Sleep -Milliseconds 400`,
-        `  $p = Get-Process -Id ${sessionPid} -ErrorAction SilentlyContinue`,
+        `  $p = Get-Process -Id ${Number(sessionPid)} -ErrorAction SilentlyContinue`,
         `  if (-not $p) { break }`,
         `  if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -match 'RustDesk') {`,
         `    [void]$u::SetWindowTextW($p.MainWindowHandle, '${safeTitle}')`,
         `  }`,
         `}`,
-      ].join('; ');
-      const renamer = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psScript], {
+      ].join('\n');
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+      const renamer = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -596,7 +602,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.7.0 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.7.1 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

@@ -163,7 +163,13 @@ function setupTray(): void {
         ? recent.map((h) => ({
             label: `${h.alias || h.id} (${h.id})`,
             click: () => {
-              launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id);
+              const st = loadStore();
+              const saved = (st.localDevices || []).find((d) => d.remoteId === h.id && d.quickPassword);
+              if (saved?.quickPassword) {
+                launchRemoteSession(h.id, h.mode || 'desktop', saved.quickPassword, h.alias, id);
+              } else {
+                showMainWindow();
+              }
             },
           }))
         : [{ label: '暂无最近连接记录', enabled: false }];
@@ -305,11 +311,13 @@ async function sendDeviceHeartbeat(): Promise<void> {
     const passwordHash = activePwd ? hashDevicePassword(deviceId, activePwd) : '';
     await backendFetch('/api/v1/devices/heartbeat', {
       method: 'POST',
+      token: store.authToken,
       body: {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
         passwordHash,
+        hostSecret: store.hostSecret || '',
       },
     });
   } catch {
@@ -363,7 +371,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.7.0');
+  desktopTelemetry.init(app.getVersion() || '1.7.1');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -450,7 +458,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.7.0',
+    version: app.getVersion() || '1.7.1',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -464,7 +472,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.7.0';
+  const currentVersion = app.getVersion() || '1.7.1';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
