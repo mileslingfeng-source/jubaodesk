@@ -11,7 +11,7 @@ interface Props {
 }
 
 const PRODUCT_ITEMS = [
-  { icon: Monitor, title: 'Windows 桌面客户端 v1.7.1', desc: '原生 60fps 超清流畅远程桌面，支持快捷访问与无人值守' },
+  { icon: Monitor, title: 'Windows 桌面客户端 v1.7.2', desc: '原生 60fps 超清流畅远程桌面，支持快捷访问与无人值守' },
   { icon: Globe, title: '全平台永久免费策略', desc: '个人与企业均免费使用，无时长限制、无广告弹窗' },
   { icon: Shield, title: '端到端安全加密隧道', desc: 'Ed25519 密钥校验与全链路加密，安全可靠' },
   { icon: Smartphone, title: '多端设备云同步', desc: '一套账号同步所有设备列表、自定义分组与快捷连接' },
@@ -40,7 +40,7 @@ export function SiteHeader({ currentPath, onNavigate, onOpenDownloadDrawer }: Pr
           <BrandLogo size={36} />
           <span className="text-lg font-extrabold tracking-tight text-slate-900">JubaoDesk</span>
           <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700">
-            v1.7.1 · 永久免费
+            v1.7.2 · 永久免费
           </span>
         </button>
 

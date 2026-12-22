@@ -34,7 +34,7 @@ interface Props {
   data: BootstrapData;
   onToast: (msg: string) => void;
   onUnauthorized: () => void;
-  onConnect: (id: string, mode: 'desktop' | 'file' | 'view', pwd?: string, alias?: string) => Promise<void>;
+  onConnect: (id: string, mode: 'desktop' | 'file' | 'view', pwd?: string, alias?: string) => Promise<unknown>;
 }
 
 export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props) {

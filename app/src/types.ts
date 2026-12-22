@@ -137,7 +137,7 @@ declare global {
         mode: 'desktop' | 'file' | 'view';
         password?: string;
         alias?: string;
-      }) => Promise<{ ok: boolean; error?: string; history: SessionRecord[] }>;
+      }) => Promise<{ ok: boolean; needPassword?: boolean; error?: string; history: SessionRecord[] }>;
       sendRegisterCode: (email: string) => Promise<{ ok: boolean; message: string }>;
       register: (payload: { username: string; email: string; emailCode: string; password: string }) => Promise<{
         ok: boolean;

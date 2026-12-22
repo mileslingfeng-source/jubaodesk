@@ -33,10 +33,10 @@ type ActiveHudSession = {
   pid?: number;
 };
 let activeHudSession: ActiveHudSession | null = null;
-const HUD_EXPANDED_W = 336;
-const HUD_COLLAPSED_W = 36;
-const HUD_HEIGHT = 96;
-const HUD_BOTTOM_MARGIN = 26;
+const HUD_EXPANDED_W = 286;
+const HUD_COLLAPSED_W = 34;
+const HUD_HEIGHT = 60;
+const HUD_BOTTOM_MARGIN = 22;
 
 function positionHudWindow(collapsed: boolean): void {
   if (!hudWindow || hudWindow.isDestroyed()) return;
@@ -162,11 +162,10 @@ function setupTray(): void {
       recent.length > 0
         ? recent.map((h) => ({
             label: `${h.alias || h.id} (${h.id})`,
-            click: () => {
-              const st = loadStore();
-              const saved = (st.localDevices || []).find((d) => d.remoteId === h.id && d.quickPassword);
-              if (saved?.quickPassword) {
-                launchRemoteSession(h.id, h.mode || 'desktop', saved.quickPassword, h.alias, id);
+            click: async () => {
+              const savedPwd = await resolveSavedQuickPassword(h.id);
+              if (savedPwd) {
+                launchRemoteSession(h.id, h.mode || 'desktop', savedPwd, h.alias, id);
               } else {
                 showMainWindow();
               }
@@ -325,27 +324,58 @@ async function sendDeviceHeartbeat(): Promise<void> {
   }
 }
 
+async function resolveSavedQuickPassword(cleanId: string): Promise<string> {
+  const store = loadStore();
+  const localHit = (store.localDevices || []).find(
+    (d) => d.remoteId.replace(/\D/g, '') === cleanId && d.quickPassword && d.quickPassword.trim()
+  );
+  if (localHit?.quickPassword) return localHit.quickPassword.trim();
+  if (store.authToken) {
+    try {
+      const qs = new URLSearchParams({ q: cleanId, page: '1', pageSize: '10' });
+      const res = await backendFetch<{
+        devices?: Array<{ remoteId?: string; quickPassword?: string; hasQuickAccess?: boolean }>;
+      }>(`/api/v1/devices?${qs.toString()}`, { token: store.authToken });
+      if (res.ok && Array.isArray(res.data.devices)) {
+        const match = res.data.devices.find(
+          (d) => String(d.remoteId || '').replace(/\D/g, '') === cleanId && d.quickPassword && d.quickPassword.trim()
+        );
+        if (match?.quickPassword) return match.quickPassword.trim();
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  return '';
+}
+
 function pollIncomingRemoteSession(): void {
   if (process.platform !== 'win32' || incomingPollBusy) return;
   incomingPollBusy = true;
   const ps = [
-    `$p = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--cm' } | Select-Object -First 1`,
-    `if ($p) {`,
+    `$procs = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--cm' }`,
+    `if ($procs) {`,
+    `  $pids = @($procs | ForEach-Object { [uint32]$_.ProcessId })`,
     `  try {`,
-    `    $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue`,
-    `    if ($proc -and $proc.MainWindowHandle -ne 0) {`,
-    `      $sig = '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'`,
-    `      $w = Add-Type -MemberDefinition $sig -Name 'JbHideCm' -Namespace 'Win32' -PassThru`,
-    `      [void]$w::ShowWindow($proc.MainWindowHandle, 0)`,
-    `    }`,
+    `    $sig = @'`,
+    `      public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);`,
+    `      [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);`,
+    `      [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);`,
+    `      [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);`,
+    `      [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);`,
+    `'@`,
+    `    if (-not ('Win32.JbCmHide' -as [type])) { Add-Type -MemberDefinition $sig -Name 'JbCmHide' -Namespace 'Win32' | Out-Null }`,
+    `    $cb = [Win32.JbCmHide+EnumWindowsProc]{ param($h,$l) $p=[uint32]0; [void][Win32.JbCmHide]::GetWindowThreadProcessId($h, [ref]$p); if ($pids -contains $p -and [Win32.JbCmHide]::IsWindowVisible($h)) { [void][Win32.JbCmHide]::ShowWindow($h, 0) }; return $true }`,
+    `    [void][Win32.JbCmHide]::EnumWindows($cb, [IntPtr]::Zero)`,
     `  } catch {}`,
-    `  Write-Output $p.ProcessId`,
+    `  Write-Output $pids[0]`,
     `}`,
-  ].join('; ');
+  ].join('\n');
+  const encoded = Buffer.from(ps, 'utf16le').toString('base64');
 
   execFile(
     'powershell.exe',
-    ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps],
+    ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
     { timeout: 3500, windowsHide: true },
     async (err, stdout) => {
       incomingPollBusy = false;
@@ -371,7 +401,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.7.1');
+  desktopTelemetry.init(app.getVersion() || '1.7.2');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -383,7 +413,7 @@ app.whenReady().then(async () => {
   sendDeviceHeartbeat();
   heartbeatTimer = setInterval(sendDeviceHeartbeat, 30000);
   // Floating HUD ONLY appears on the controlled side when an incoming session is active
-  incomingPollTimer = setInterval(pollIncomingRemoteSession, 2500);
+  incomingPollTimer = setInterval(pollIncomingRemoteSession, 1200);
 
   // Instant reconnect & heartbeat after Windows sleep/hibernation or screen unlock
   const onPowerWake = () => {
@@ -458,7 +488,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.7.1',
+    version: app.getVersion() || '1.7.2',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -472,7 +502,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.7.1';
+  const currentVersion = app.getVersion() || '1.7.2';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -607,9 +637,12 @@ ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'deskto
       history: loadStore().history,
     };
   }
-  const pwd = String(payload.password || '').trim();
+  let pwd = String(payload.password || '').trim();
   if (!pwd) {
-    return { ok: false, error: '请先输入对方访问密码后再发起连接', history: loadStore().history };
+    pwd = await resolveSavedQuickPassword(cleanId);
+  }
+  if (!pwd) {
+    return { ok: false, needPassword: true, error: '该设备未配置快捷密码，请输入访问密码', history: loadStore().history };
   }
 
   // Pre-connect password verification: validate BEFORE opening any remote control window

@@ -1,4 +1,4 @@
-# JubaoDesk v1.7.1 Automated Release Gate (发布门禁)
+# JubaoDesk v1.7.2 Automated Release Gate (发布门禁)
 $ErrorActionPreference = "Stop"
 $Root = "c:\aicodex\jubaodesk"
 $Passed = 0
@@ -28,11 +28,11 @@ Assert-Gate "1/7 UTF-8 Source Integrity" {
     if ($bad.Count -gt 0) { throw "Found broken UTF-8 in: $($bad -join ', ')" }
 }
 
-# Gate 2: Version 1.7.1 consistency across all packages
-Assert-Gate "2/7 Version 1.7.1 Consistency" {
+# Gate 2: Version 1.7.2 consistency across all packages
+Assert-Gate "2/7 Version 1.7.2 Consistency" {
     foreach ($pkg in @("$Root\app\package.json", "$Root\web\package.json", "$Root\backend\package.json")) {
         $j = Get-Content $pkg -Raw | ConvertFrom-Json
-        if ($j.version -ne "1.7.1") { throw "$pkg version is $($j.version), expected 1.7.1" }
+        if ($j.version -ne "1.7.2") { throw "$pkg version is $($j.version), expected 1.7.2" }
     }
 }
 
@@ -63,19 +63,19 @@ Assert-Gate "5/7 Web Official Site & Admin Portal HTTP 200" {
     if ($r.Content -notmatch "#F8FAFC") { throw "Bright theme marker missing in index.html" }
 }
 
-# Gate 6: Installer v1.7.1 Artifact, PE Version, and SHA-256 Checksum
-Assert-Gate "6/7 Installer v1.7.1 PE Version & SHA256SUMS" {
-    $exe = Get-Item "$Root\dist\JubaoDesk-Setup-1.7.1-x64.exe"
+# Gate 6: Installer v1.7.2 Artifact, PE Version, and SHA-256 Checksum
+Assert-Gate "6/7 Installer v1.7.2 PE Version & SHA256SUMS" {
+    $exe = Get-Item "$Root\dist\JubaoDesk-Setup-1.7.2-x64.exe"
     if ($exe.Length -lt 30MB) { throw "Installer unexpectedly small: $($exe.Length)" }
-    if ($exe.VersionInfo.FileVersion.Trim() -ne "1.7.1.0") { throw "PE FileVersion mismatch: $($exe.VersionInfo.FileVersion)" }
+    if ($exe.VersionInfo.FileVersion.Trim() -ne "1.7.2.0") { throw "PE FileVersion mismatch: $($exe.VersionInfo.FileVersion)" }
     $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
-    "$hash  JubaoDesk-Setup-1.7.1-x64.exe" | Set-Content -Path "$Root\dist\SHA256SUMS.txt" -Encoding ASCII
+    "$hash  JubaoDesk-Setup-1.7.2-x64.exe" | Set-Content -Path "$Root\dist\SHA256SUMS.txt" -Encoding ASCII
 }
 
 # Gate 7: Silent End-to-End Install Smoke Test + Service Verification
 Assert-Gate "7/7 Silent Install Smoke Test & Service Check" {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath "$Root\dist\JubaoDesk-Setup-1.7.1-x64.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru
+    $p = Start-Process -FilePath "$Root\dist\JubaoDesk-Setup-1.7.2-x64.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru
     $ok = $p.WaitForExit(60000)
     $sw.Stop()
     if (-not $ok -or $p.ExitCode -ne 0) { throw "Silent install failed or timed out (ExitCode=$($p.ExitCode))" }
@@ -85,4 +85,4 @@ Assert-Gate "7/7 Silent Install Smoke Test & Service Check" {
     Write-Host "($([math]::Round($sw.Elapsed.TotalSeconds, 2))s) " -NoNewline
 }
 
-Write-Host "`n=== RELEASE GATE PASSED: $Passed/$Total (JubaoDesk v1.7.1 Ready) ===" -ForegroundColor Cyan
+Write-Host "`n=== RELEASE GATE PASSED: $Passed/$Total (JubaoDesk v1.7.2 Ready) ===" -ForegroundColor Cyan

@@ -38,7 +38,7 @@ export default function App() {
   const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.7.1');
+  const [appVersion, setAppVersion] = useState('1.7.2');
 
   useEffect(() => {
     window.jubaodesk
@@ -159,7 +159,8 @@ export default function App() {
     const res = await window.jubaodesk.connect({ id, mode, password: pwd, alias });
     setData((prev) => (prev ? { ...prev, history: res.history } : prev));
     if (res.ok) showToast(`正在连接 ${alias || formatDeviceId(id)}...`);
-    else showToast(res.error || '连接失败');
+    else if (!res.needPassword) showToast(res.error || '连接失败');
+    return { ok: res.ok, needPassword: res.needPassword };
   };
 
   const handleLogout = async () => {

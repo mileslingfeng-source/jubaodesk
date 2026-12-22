@@ -13,16 +13,22 @@ import {
   Zap,
   Lock,
   Sparkles,
+  X,
 } from 'lucide-react';
 import heroEmptyImg from '../assets/hero-empty.jpg';
-import type { BootstrapData } from '../types';
+import type { BootstrapData, SessionRecord } from '../types';
 
 interface Props {
   data: BootstrapData;
   onToast: (msg: string) => void;
   onRefreshPassword: () => Promise<void>;
   onSaveQuickAccess: (enabled: boolean, fixedPassword: string) => Promise<void>;
-  onConnect: (id: string, mode: 'desktop' | 'file' | 'view', pwd?: string) => Promise<void>;
+  onConnect: (
+    id: string,
+    mode: 'desktop' | 'file' | 'view',
+    pwd?: string,
+    alias?: string
+  ) => Promise<{ ok: boolean; needPassword?: boolean }>;
 }
 
 export function formatDeviceId(raw: string): string {
@@ -49,6 +55,18 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
 
   const [editingQuick, setEditingQuick] = useState(false);
   const [fixedPwdInput, setFixedPwdInput] = useState(data.fixedPassword || '');
+  const [recentPwdItem, setRecentPwdItem] = useState<SessionRecord | null>(null);
+  const [recentPwdInput, setRecentPwdInput] = useState('');
+
+  const recentHistory = data.history.filter((h) => h.id.replace(/\D/g, '') !== data.deviceId.replace(/\D/g, ''));
+
+  const handleRecentClick = async (item: SessionRecord) => {
+    const res = await onConnect(item.id, item.mode, undefined, item.alias);
+    if (res?.needPassword) {
+      setRecentPwdItem(item);
+      setRecentPwdInput('');
+    }
+  };
 
   const handleCopy = async (value: string, field: 'id' | 'pwd', label: string) => {
     await window.jubaodesk.copy(value);
@@ -326,7 +344,7 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
           <span className="text-[11px] text-slate-400 dark:text-slate-500">支持全平台免费无限时长远程协助</span>
         </div>
 
-        {data.history.length === 0 ? (
+        {recentHistory.length === 0 ? (
           <div className="relative mt-3 flex flex-1 items-center justify-between overflow-hidden rounded-xl border border-blue-100/90 bg-gradient-to-r from-blue-50/70 via-white to-sky-50/70 px-8 py-3 dark:border-white/[0.05] dark:from-[#0B1120] dark:via-[#0B1120] dark:to-[#0B1120]">
             <div className="z-10 max-w-sm">
               <h4 className="text-[16px] font-semibold text-slate-900 dark:text-white">安全、顺畅、永久免费远程控制</h4>
@@ -348,10 +366,10 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
           </div>
         ) : (
           <div className="mt-3 grid grid-cols-3 gap-3">
-            {data.history.slice(0, 6).map((item) => (
+            {recentHistory.slice(0, 6).map((item) => (
               <button
                 key={item.id}
-                onClick={() => onConnect(item.id, item.mode)}
+                onClick={() => handleRecentClick(item)}
                 className="group flex items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 text-left transition-all hover:border-blue-300 hover:bg-blue-50/50 dark:border-white/[0.07] dark:bg-[#11192B]/80 dark:hover:border-sky-400/35 dark:hover:bg-[#152036]"
               >
                 <div className="flex items-center gap-2.5">
@@ -371,6 +389,76 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
           </div>
         )}
       </motion.section>
+
+      {/* Password Prompt Modal when clicking a Recent Device without saved quickPassword */}
+      <AnimatePresence>
+        {recentPwdItem && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setRecentPwdItem(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-sm dark:bg-black/65"
+          >
+            <motion.form
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!recentPwdInput.trim()) {
+                  onToast('请输入访问密码');
+                  return;
+                }
+                const target = recentPwdItem;
+                const pwd = recentPwdInput.trim();
+                setRecentPwdItem(null);
+                setRecentPwdInput('');
+                await onConnect(target.id, target.mode, pwd, target.alias);
+              }}
+              className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-white/10 dark:bg-[#11192B]"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-[15px] font-semibold text-slate-900 dark:text-white">输入访问密码</h3>
+                <button
+                  type="button"
+                  onClick={() => setRecentPwdItem(null)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <p className="mt-1.5 text-[12px] text-slate-500 dark:text-slate-400">
+                目标设备：<span className="font-semibold text-slate-800 dark:text-slate-200">{recentPwdItem.alias}</span>（{formatDeviceId(recentPwdItem.id)}）
+              </p>
+              <input
+                autoFocus
+                type="password"
+                value={recentPwdInput}
+                onChange={(e) => setRecentPwdInput(e.target.value)}
+                placeholder="请输入对方随机密码或固定密码"
+                className="mt-4 h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-[13px] text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-white dark:focus:border-sky-400/60"
+              />
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRecentPwdItem(null)}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-[12px] font-medium text-slate-600 hover:bg-slate-50 dark:border-white/10 dark:text-slate-300 dark:hover:bg-white/[0.05]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-xl bg-blue-600 px-5 py-2 text-[12px] font-semibold text-white hover:bg-blue-700"
+                >
+                  立即连接
+                </button>
+              </div>
+            </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
