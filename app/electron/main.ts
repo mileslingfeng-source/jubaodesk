@@ -352,23 +352,32 @@ async function resolveSavedQuickPassword(cleanId: string): Promise<string> {
 function pollIncomingRemoteSession(): void {
   if (process.platform !== 'win32' || incomingPollBusy) return;
   incomingPollBusy = true;
+  const csharp =
+    'public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); ' +
+    '[DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); ' +
+    '[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); ' +
+    '[DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd); ' +
+    '[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd); ' +
+    'public static int HideByPids(uint[] pids) { ' +
+    '  int hidden = 0; ' +
+    '  EnumWindows((h, l) => { ' +
+    '    uint p; GetWindowThreadProcessId(h, out p); ' +
+    '    if (Array.IndexOf(pids, p) >= 0 && IsWindowVisible(h)) { ShowWindow(h, 0); hidden++; } ' +
+    '    return true; ' +
+    '  }, IntPtr.Zero); ' +
+    '  return hidden; ' +
+    '}';
   const ps = [
+    `$ProgressPreference = 'SilentlyContinue'`,
     `$procs = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--cm' }`,
     `if ($procs) {`,
-    `  $pids = @($procs | ForEach-Object { [uint32]$_.ProcessId })`,
+    `  $pids = [uint32[]]@($procs | ForEach-Object { [uint32]$_.ProcessId })`,
     `  try {`,
-    `    $sig = @'`,
-    `      public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);`,
-    `      [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);`,
-    `      [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);`,
-    `      [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);`,
-    `      [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);`,
-    `'@`,
-    `    if (-not ('Win32.JbCmHide' -as [type])) { Add-Type -MemberDefinition $sig -Name 'JbCmHide' -Namespace 'Win32' | Out-Null }`,
-    `    $cb = [Win32.JbCmHide+EnumWindowsProc]{ param($h,$l) $p=[uint32]0; [void][Win32.JbCmHide]::GetWindowThreadProcessId($h, [ref]$p); if ($pids -contains $p -and [Win32.JbCmHide]::IsWindowVisible($h)) { [void][Win32.JbCmHide]::ShowWindow($h, 0) }; return $true }`,
-    `    [void][Win32.JbCmHide]::EnumWindows($cb, [IntPtr]::Zero)`,
+    `    $sig = '${csharp}'`,
+    `    if (-not ('Win32.JbCmHide2' -as [type])) { Add-Type -MemberDefinition $sig -Name 'JbCmHide2' -Namespace 'Win32' | Out-Null }`,
+    `    [void][Win32.JbCmHide2]::HideByPids($pids)`,
     `  } catch {}`,
-    `  Write-Output $pids[0]`,
+    `  Write-Output ("CMPID=" + $pids[0])`,
     `}`,
   ].join('\n');
   const encoded = Buffer.from(ps, 'utf16le').toString('base64');
@@ -380,8 +389,8 @@ function pollIncomingRemoteSession(): void {
     async (err, stdout) => {
       incomingPollBusy = false;
       if (err) return;
-      const pidStr = String(stdout || '').trim();
-      const cmPid = /^\d+$/.test(pidStr) ? Number(pidStr) : 0;
+      const m = String(stdout || '').match(/CMPID=(\d+)/);
+      const cmPid = m ? Number(m[1]) : 0;
       if (cmPid > 0) {
         if (!activeHudSession || activeHudSession.pid !== cmPid) {
           const myId = await getDeviceId().catch(() => '');
@@ -401,7 +410,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.7.2');
+  desktopTelemetry.init(app.getVersion() || '1.7.3');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -488,7 +497,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.7.2',
+    version: app.getVersion() || '1.7.3',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -502,7 +511,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.7.2';
+  const currentVersion = app.getVersion() || '1.7.3';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
