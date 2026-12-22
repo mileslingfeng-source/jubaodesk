@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ChevronLeft, ChevronRight, Copy, Check, PhoneOff, LayoutGrid } from 'lucide-react';
+import { ChevronLeft, ChevronRight, PhoneOff, LayoutGrid, ShieldCheck } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import { formatDeviceId } from './RemoteView';
 import type { ActiveRemoteHudState } from '../types';
@@ -19,18 +19,13 @@ export function SessionHud() {
   const [collapsed, setCollapsed] = useState(false);
   const [isSlidingOut, setIsSlidingOut] = useState(false);
   const [elapsed, setElapsed] = useState('00:00');
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    // Transparent canvas for frameless floating HUD
+    // 100% transparent root canvas for frameless floating HUD
     document.documentElement.style.background = 'transparent';
     document.body.style.background = 'transparent';
-    try {
-      const theme = localStorage.getItem('jubaodesk_theme') === 'dark' ? 'dark' : 'light';
-      document.documentElement.classList.toggle('dark', theme === 'dark');
-    } catch {
-      // ignore
-    }
+    const rootEl = document.getElementById('root');
+    if (rootEl) rootEl.style.background = 'transparent';
 
     const fetchState = () => {
       window.jubaodesk
@@ -68,7 +63,7 @@ export function SessionHud() {
       setCollapsed(true);
       setIsSlidingOut(false);
       await window.jubaodesk.hudSetCollapsed(true);
-    }, 280);
+    }, 260);
   };
 
   const handleExpand = async () => {
@@ -76,15 +71,6 @@ export function SessionHud() {
     await window.jubaodesk.hudSetCollapsed(false);
     setCollapsed(false);
   };
-
-  const handleCopy = async () => {
-    if (!session) return;
-    await window.jubaodesk.copy(session.remoteId);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
-  };
-
-  const modeLabel = session?.mode === 'file' ? '文件传输' : session?.mode === 'view' ? '仅查看' : '远程桌面';
 
   return (
     <div className="flex h-screen w-screen items-center justify-end overflow-hidden bg-transparent select-none">
@@ -100,73 +86,76 @@ export function SessionHud() {
             whileTap={{ scale: 0.96 }}
             transition={{ type: 'spring', stiffness: 420, damping: 30 }}
             onClick={handleExpand}
-            title="展开 JubaoDesk 远程连接悬浮窗"
-            className="group flex h-[76px] w-[34px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-l-2xl border border-r-0 border-blue-200/90 bg-white/95 text-blue-600 shadow-[-6px_8px_24px_rgba(15,23,42,0.18)] backdrop-blur-xl transition-colors hover:bg-blue-50 dark:border-sky-400/35 dark:bg-[#11192B]/95 dark:text-sky-300 dark:hover:bg-[#162544]"
+            title="展开远程受控悬浮窗"
+            className="group flex h-[74px] w-[32px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-l-2xl border border-r-0 border-white/25 bg-slate-950/30 text-white shadow-[-4px_6px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:bg-slate-950/45"
           >
             <span className="relative flex h-2.5 w-2.5">
               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
             </span>
-            <ChevronLeft className="h-4 w-4 transition-transform group-hover:-translate-x-0.5" />
+            <ChevronLeft className="h-4 w-4 drop-shadow transition-transform group-hover:-translate-x-0.5" />
           </motion.button>
         ) : (
           <motion.div
             key="hud-panel"
-            initial={{ x: 310, opacity: 0.4 }}
-            animate={{ x: isSlidingOut ? 310 : 0, opacity: isSlidingOut ? 0.35 : 1 }}
+            initial={{ x: 310, opacity: 0.2 }}
+            animate={{ x: isSlidingOut ? 310 : 0, opacity: isSlidingOut ? 0.2 : 1 }}
             transition={{ type: 'spring', stiffness: 360, damping: 32, mass: 0.85 }}
-            className="flex h-[96px] w-[332px] items-stretch overflow-hidden rounded-l-2xl border border-r-0 border-slate-200/95 bg-white/95 shadow-[-10px_14px_34px_rgba(15,23,42,0.2)] backdrop-blur-xl dark:border-white/12 dark:bg-[#11192B]/95 dark:shadow-[-12px_16px_38px_rgba(0,0,0,0.55)]"
+            className="flex h-[90px] w-[328px] items-stretch overflow-hidden rounded-l-2xl border border-r-0 border-white/25 bg-slate-950/28 text-white shadow-[-8px_12px_30px_rgba(0,0,0,0.24)] backdrop-blur-md"
           >
-            {/* Main Session Info & Controls */}
+            {/* Left Edge-Dock Collapse Trigger (on the LEFT side of the floating HUD) */}
+            <button
+              type="button"
+              onClick={handleCollapse}
+              title="贴边隐藏"
+              className="flex w-7 shrink-0 cursor-pointer flex-col items-center justify-center border-r border-white/15 bg-white/[0.06] text-white/80 transition-colors hover:bg-white/[0.16] hover:text-white"
+            >
+              <ChevronRight className="h-4 w-4 drop-shadow" />
+            </button>
+
+            {/* Transparent Main Session Info & Controls (Controlled Side Only) */}
             <div className="flex flex-1 flex-col justify-between px-3.5 py-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <BrandMark size={20} />
+                  <BrandMark size={19} />
                   <span className="relative flex h-2 w-2 shrink-0">
                     <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
                   </span>
-                  <span className="truncate text-[12.5px] font-bold text-slate-900 dark:text-white">
-                    {session?.alias || (session ? formatDeviceId(session.remoteId) : '正在连接...')}
+                  <span className="truncate text-[12.5px] font-semibold tracking-tight text-white drop-shadow-xs">
+                    {session?.alias || '正在被远程控制'}
                   </span>
                 </div>
-                <span className="shrink-0 rounded-full bg-blue-50 px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-blue-700 dark:bg-[#162544] dark:text-sky-300">
+                <span className="shrink-0 rounded-full border border-white/20 bg-white/10 px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-white">
                   {elapsed}
                 </span>
               </div>
 
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                    {modeLabel}
+                <div className="flex items-center gap-1.5 text-[11px] text-white/85">
+                  <span className="inline-flex items-center gap-1 rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                    <ShieldCheck className="h-3 w-3" />
+                    安全受控中
                   </span>
-                  <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                    {session ? formatDeviceId(session.remoteId) : ''}
-                  </span>
+                  {session?.remoteId && (
+                    <span className="font-mono text-[10.5px] text-white/75">{formatDeviceId(session.remoteId)}</span>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={handleCopy}
-                    title="复制对方设备 ID"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/90 bg-slate-50 text-slate-600 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300 dark:hover:bg-[#162544] dark:hover:text-sky-300"
-                  >
-                    {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                  </button>
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => window.jubaodesk.hudShowMain()}
                     title="打开 JubaoDesk 主界面"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/90 bg-slate-50 text-slate-600 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-300 dark:hover:bg-[#162544] dark:hover:text-sky-300"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white/90 transition-colors hover:bg-white/20 hover:text-white"
                   >
                     <LayoutGrid className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
                     onClick={() => window.jubaodesk.hudDisconnect()}
-                    title="断开当前远程连接"
-                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-rose-500 px-2.5 text-[11px] font-semibold text-white transition-colors hover:bg-rose-600"
+                    title="立即断开远程控制"
+                    className="inline-flex h-7 items-center gap-1 rounded-lg bg-rose-500/90 px-2.5 text-[11px] font-semibold text-white shadow-xs transition-colors hover:bg-rose-500"
                   >
                     <PhoneOff className="h-3 w-3" />
                     <span>断开</span>
@@ -174,16 +163,6 @@ export function SessionHud() {
                 </div>
               </div>
             </div>
-
-            {/* Right Edge-Dock Collapse Trigger */}
-            <button
-              type="button"
-              onClick={handleCollapse}
-              title="贴边隐藏"
-              className="flex w-7 shrink-0 cursor-pointer flex-col items-center justify-center border-l border-slate-200/80 bg-slate-50/90 text-slate-400 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:border-white/[0.07] dark:bg-white/[0.03] dark:text-slate-400 dark:hover:bg-[#162544] dark:hover:text-sky-300"
-            >
-              <ChevronRight className="h-4 w-4" />
-            </button>
           </motion.div>
         )}
       </AnimatePresence>

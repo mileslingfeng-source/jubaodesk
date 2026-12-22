@@ -56,8 +56,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.6.1',
-  buildSha: process.env.BUILD_SHA || 'prod-1.6.1',
+  version: '1.7.0',
+  buildSha: process.env.BUILD_SHA || 'prod-1.7.0',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -153,7 +153,7 @@ async function lookupGeoIp(ip) {
   if (geoCache.has(ip)) return geoCache.get(ip);
   try {
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 2000);
+    const t = setTimeout(() => controller.abort(), 1200);
     const r = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?lang=zh-CN`, {
       signal: controller.signal,
     });
@@ -172,7 +172,16 @@ async function lookupGeoIp(ip) {
   } catch {
     // fallback silently
   }
-  return { country: '未知地区', region: '', city: '', isp: '' };
+  const fallback = { country: '未知地区', region: '', city: '', isp: '' };
+  return fallback;
+}
+
+function getGeoFast(ip, req) {
+  if (geoCache.has(ip)) return geoCache.get(ip);
+  // Warm cache asynchronously so heartbeat / visit endpoints never stall on third-party GeoIP
+  lookupGeoIp(ip).catch(() => {});
+  const cfCountry = String(req?.headers?.['cf-ipcountry'] || '').trim();
+  return { country: cfCountry && cfCountry !== 'XX' ? cfCountry : '未知地区', region: '', city: '', isp: '' };
 }
 
 function sendJson(res, status, data, extraHeaders = {}) {
@@ -362,7 +371,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/v1/analytics/visit') {
       const body = await readBody(req);
       const ip = getClientIp(req);
-      const geo = await lookupGeoIp(ip);
+      const geo = getGeoFast(ip, req);
       recordWebVisit(db, {
         visitorId: body.visitorId || ip,
         ip,
@@ -377,10 +386,10 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/v1/analytics/download') {
       const body = await readBody(req);
       const ip = getClientIp(req);
-      const geo = await lookupGeoIp(ip);
+      const geo = getGeoFast(ip, req);
       recordDownloadEvent(db, {
-        version: body.version || '1.6.1',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.6.1-x64.exe',
+        version: body.version || '1.7.0',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.7.0-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -435,14 +444,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.6.1', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.7.0', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.6.1',
-        minSupportedVersion: '1.6.1',
+        latestVersion: '1.7.0',
+        minSupportedVersion: '1.7.0',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -931,16 +940,24 @@ const server = http.createServer(async (req, res) => {
       const now = new Date().toISOString();
       const hostname = String(body.hostname || '').trim();
       const osName = String(body.osName || '').trim();
+      const passwordHash = String(body.passwordHash || '').trim();
       const ip = getClientIp(req);
-      const geo = await lookupGeoIp(ip);
+      const geo = getGeoFast(ip, req);
       recordInstallHeartbeat(db, {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.6.1'),
+        appVersion: String(body.version || '1.7.0'),
         ip,
         geo,
       });
+      if (/^[a-f0-9]{64}$/i.test(passwordHash)) {
+        db.prepare(
+          `INSERT INTO device_auth_hashes (remote_id, pwd_hash, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(remote_id) DO UPDATE SET pwd_hash = excluded.pwd_hash, updated_at = excluded.updated_at`
+        ).run(remoteId, passwordHash.toLowerCase(), now);
+      }
       db.prepare(
         `UPDATE devices
          SET is_online = 1,
@@ -950,6 +967,32 @@ const server = http.createServer(async (req, res) => {
          WHERE remote_id = ?`
       ).run(now, hostname, hostname, osName, osName, remoteId);
       return sendJson(res, 200, { ok: true, time: now });
+    }
+
+    // Pre-connect password verification (validates BEFORE opening remote viewer window)
+    if (method === 'POST' && p === '/api/v1/devices/verify-password') {
+      const body = await readBody(req);
+      const remoteId = String(body.remoteId || '').replace(/\D/g, '');
+      const passwordHash = String(body.passwordHash || '').trim().toLowerCase();
+      if (remoteId.length < 6 || !/^[a-f0-9]{64}$/.test(passwordHash)) {
+        return sendJson(res, 400, { ok: false, verified: false, message: '请输入有效的设备 ID 与访问密码' });
+      }
+      const row = db.prepare('SELECT pwd_hash FROM device_auth_hashes WHERE remote_id = ?').get(remoteId);
+      if (!row) {
+        return sendJson(res, 200, { ok: true, verified: null });
+      }
+      const a = Buffer.from(row.pwd_hash, 'utf8');
+      const b = Buffer.from(passwordHash, 'utf8');
+      const matched = a.length === b.length && crypto.timingSafeEqual(a, b);
+      if (!matched) {
+        return sendJson(res, 200, {
+          ok: true,
+          verified: false,
+          code: 'PASSWORD_MISMATCH',
+          message: '访问密码错误，请核对对方密码后重试',
+        });
+      }
+      return sendJson(res, 200, { ok: true, verified: true });
     }
 
     if (method === 'GET' && p === '/api/v1/devices') {

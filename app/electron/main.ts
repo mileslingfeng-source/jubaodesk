@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, clipboard, Tray, Menu, nativeImage, shell, powerMonitor, screen } from 'electron';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -11,6 +12,7 @@ import {
   updatePreferences,
   type AppPreferences,
   generateRandomPassword,
+  hashDevicePassword,
   applyEnginePassword,
   checkConnectionReady,
   launchRemoteSession,
@@ -31,9 +33,9 @@ type ActiveHudSession = {
   pid?: number;
 };
 let activeHudSession: ActiveHudSession | null = null;
-const HUD_EXPANDED_W = 342;
-const HUD_COLLAPSED_W = 40;
-const HUD_HEIGHT = 108;
+const HUD_EXPANDED_W = 336;
+const HUD_COLLAPSED_W = 36;
+const HUD_HEIGHT = 96;
 const HUD_BOTTOM_MARGIN = 26;
 
 function positionHudWindow(collapsed: boolean): void {
@@ -161,19 +163,7 @@ function setupTray(): void {
         ? recent.map((h) => ({
             label: `${h.alias || h.id} (${h.id})`,
             click: () => {
-              const startedAt = Date.now();
-              const res = launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id, () => {
-                if (activeHudSession && activeHudSession.startedAt === startedAt) closeSessionHud();
-              });
-              if (res.ok) {
-                openSessionHud({
-                  remoteId: h.id,
-                  alias: h.alias || `设备 ${h.id.slice(-4)}`,
-                  mode: h.mode || 'desktop',
-                  startedAt,
-                  pid: res.pid,
-                });
-              }
+              launchRemoteSession(h.id, h.mode || 'desktop', undefined, h.alias, id);
             },
           }))
         : [{ label: '暂无最近连接记录', enabled: false }];
@@ -303,17 +293,23 @@ function createWindow() {
 }
 
 let heartbeatTimer: NodeJS.Timeout | null = null;
+let incomingPollTimer: NodeJS.Timeout | null = null;
+let incomingPollBusy = false;
 
 async function sendDeviceHeartbeat(): Promise<void> {
   try {
     const deviceId = await getDeviceId();
     if (!deviceId) return;
+    const store = loadStore();
+    const activePwd = store.quickAccessEnabled && store.fixedPassword ? store.fixedPassword : store.tempPassword;
+    const passwordHash = activePwd ? hashDevicePassword(deviceId, activePwd) : '';
     await backendFetch('/api/v1/devices/heartbeat', {
       method: 'POST',
       body: {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
+        passwordHash,
       },
     });
   } catch {
@@ -321,8 +317,53 @@ async function sendDeviceHeartbeat(): Promise<void> {
   }
 }
 
+function pollIncomingRemoteSession(): void {
+  if (process.platform !== 'win32' || incomingPollBusy) return;
+  incomingPollBusy = true;
+  const ps = [
+    `$p = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--cm' } | Select-Object -First 1`,
+    `if ($p) {`,
+    `  try {`,
+    `    $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue`,
+    `    if ($proc -and $proc.MainWindowHandle -ne 0) {`,
+    `      $sig = '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'`,
+    `      $w = Add-Type -MemberDefinition $sig -Name 'JbHideCm' -Namespace 'Win32' -PassThru`,
+    `      [void]$w::ShowWindow($proc.MainWindowHandle, 0)`,
+    `    }`,
+    `  } catch {}`,
+    `  Write-Output $p.ProcessId`,
+    `}`,
+  ].join('; ');
+
+  execFile(
+    'powershell.exe',
+    ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps],
+    { timeout: 3500, windowsHide: true },
+    async (err, stdout) => {
+      incomingPollBusy = false;
+      if (err) return;
+      const pidStr = String(stdout || '').trim();
+      const cmPid = /^\d+$/.test(pidStr) ? Number(pidStr) : 0;
+      if (cmPid > 0) {
+        if (!activeHudSession || activeHudSession.pid !== cmPid) {
+          const myId = await getDeviceId().catch(() => '');
+          openSessionHud({
+            remoteId: myId,
+            alias: '正在被远程控制',
+            mode: 'desktop',
+            startedAt: Date.now(),
+            pid: cmPid,
+          });
+        }
+      } else if (activeHudSession) {
+        closeSessionHud();
+      }
+    }
+  );
+}
+
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.6.1');
+  desktopTelemetry.init(app.getVersion() || '1.7.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -333,6 +374,8 @@ app.whenReady().then(async () => {
   setupTray();
   sendDeviceHeartbeat();
   heartbeatTimer = setInterval(sendDeviceHeartbeat, 30000);
+  // Floating HUD ONLY appears on the controlled side when an incoming session is active
+  incomingPollTimer = setInterval(pollIncomingRemoteSession, 2500);
 
   // Instant reconnect & heartbeat after Windows sleep/hibernation or screen unlock
   const onPowerWake = () => {
@@ -350,6 +393,10 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (incomingPollTimer) {
+    clearInterval(incomingPollTimer);
+    incomingPollTimer = null;
+  }
   closeSessionHud();
 });
 
@@ -403,7 +450,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.6.1',
+    version: app.getVersion() || '1.7.0',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -417,7 +464,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.6.1';
+  const currentVersion = app.getVersion() || '1.7.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -509,6 +556,7 @@ ipcMain.handle('engine:refresh-password', async () => {
     if (!sync.ok) {
       return { tempPassword: store.tempPassword, error: sync.error };
     }
+    sendDeviceHeartbeat().catch(() => {});
   }
   return { tempPassword: store.tempPassword };
 });
@@ -526,6 +574,7 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
   store.quickAccessEnabled = enabled;
   store.fixedPassword = fixedPassword.trim();
   saveStore(store);
+  sendDeviceHeartbeat().catch(() => {});
   if (store.authToken) {
     syncSelfDeviceToCloud(store.authToken, true).catch(() => {});
   }
@@ -540,11 +589,43 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
 ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
   const localId = await getDeviceId();
   const cleanId = payload.id.replace(/\D/g, '');
-  const startedAt = Date.now();
-  const res = launchRemoteSession(payload.id, payload.mode, payload.password, payload.alias, localId, async () => {
-    if (activeHudSession && activeHudSession.startedAt === startedAt) {
-      closeSessionHud();
+  if (cleanId.length < 6) {
+    return { ok: false, error: '请输入有效的对方设备 ID', history: loadStore().history };
+  }
+  if (localId && cleanId === localId) {
+    return {
+      ok: false,
+      error: '不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接此主机）',
+      history: loadStore().history,
+    };
+  }
+  const pwd = String(payload.password || '').trim();
+  if (!pwd) {
+    return { ok: false, error: '请先输入对方访问密码后再发起连接', history: loadStore().history };
+  }
+
+  // Pre-connect password verification: validate BEFORE opening any remote control window
+  try {
+    const check = await backendFetch<{ ok?: boolean; verified?: boolean | null; message?: string }>(
+      '/api/v1/devices/verify-password',
+      {
+        method: 'POST',
+        body: { remoteId: cleanId, passwordHash: hashDevicePassword(cleanId, pwd) },
+      }
+    );
+    if (check.ok && check.data.verified === false) {
+      return {
+        ok: false,
+        error: check.data.message || '访问密码错误，请核对对方密码后重试',
+        history: loadStore().history,
+      };
     }
+  } catch {
+    // non-fatal network fallback
+  }
+
+  // Outgoing controller side NEVER opens the floating HUD (HUD is controlled-side only)
+  const res = launchRemoteSession(payload.id, payload.mode, pwd, payload.alias, localId, async () => {
     const curStore = loadStore();
     const prefs = getPreferences(curStore);
     if (prefs.refreshPwdAfterSession && (!curStore.quickAccessEnabled || !curStore.fixedPassword)) {
@@ -552,19 +633,11 @@ ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'deskto
       curStore.tempPassword = nextPwd;
       saveStore(curStore);
       await applyEnginePassword(nextPwd).catch(() => {});
+      sendDeviceHeartbeat().catch(() => {});
       mainWindow?.webContents.send('engine:password-rotated', nextPwd);
     }
   });
-  if (res.ok) {
-    openSessionHud({
-      remoteId: cleanId,
-      alias: payload.alias || `设备 ${cleanId.slice(-4)}`,
-      mode: payload.mode,
-      startedAt,
-      pid: res.pid,
-    });
-    if (rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
-  }
+  if (res.ok && rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
   return { ...res, history: loadStore().history };
 });
 

@@ -122,6 +122,12 @@ db.exec(`
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS device_auth_hashes (
+    remote_id TEXT PRIMARY KEY,
+    pwd_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 // Safe incremental migration for existing DBs

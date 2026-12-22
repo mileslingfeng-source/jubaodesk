@@ -68,8 +68,12 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
       onToast('不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接）');
       return;
     }
+    if (!remotePwd.trim()) {
+      onToast('请先输入对方访问密码后再发起连接');
+      return;
+    }
     setConnecting(true);
-    await onConnect(clean, mode, remotePwd);
+    await onConnect(clean, mode, remotePwd.trim());
     setConnecting(false);
   };
 
@@ -280,13 +284,14 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
                 </div>
                 <div>
                   <label className="mb-1.5 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    访问密码（选填，留空将在连接时输入）
+                    访问密码（必填，连接前将自动校验密码正确性）
                   </label>
                   <input
+                    required
                     type="password"
                     value={remotePwd}
                     onChange={(e) => setRemotePwd(e.target.value)}
-                    placeholder="输入对方随机密码或固定密码"
+                    placeholder="请输入对方随机密码或固定密码"
                     className="h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-4 text-[13px] text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-sky-400/60"
                   />
                 </div>

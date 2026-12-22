@@ -35,9 +35,10 @@ export default function App() {
   const [showAuth, setShowAuth] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [quickQuery, setQuickQuery] = useState('');
+  const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.6.1');
+  const [appVersion, setAppVersion] = useState('1.7.0');
 
   useEffect(() => {
     window.jubaodesk
@@ -349,9 +350,15 @@ export default function App() {
                   showToast('不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接）');
                   return;
                 }
+                if (!quickPwd.trim()) {
+                  showToast('请先输入对方访问密码后再发起连接');
+                  return;
+                }
                 setShowSearch(false);
+                const pwd = quickPwd.trim();
                 setQuickQuery('');
-                await handleConnect(clean, 'desktop');
+                setQuickPwd('');
+                await handleConnect(clean, 'desktop', pwd);
               }}
               className="w-full max-w-lg overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-white/12 dark:bg-[#11192B]"
             >
@@ -361,15 +368,30 @@ export default function App() {
                   autoFocus
                   value={quickQuery}
                   onChange={(e) => setQuickQuery(e.target.value)}
-                  placeholder="输入对方 9 位设备 ID 回车直接连接..."
+                  placeholder="输入对方设备 ID..."
                   className="flex-1 bg-transparent text-[14px] text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-white dark:placeholder:text-slate-500"
                 />
                 <button type="button" onClick={() => setShowSearch(false)} className="text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-white">
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <div className="flex items-center justify-between px-4 py-2.5 text-[11px] text-slate-500">
-                <span>按 Enter 立即发起远程桌面连接</span>
+              <div className="flex items-center gap-3 border-b border-slate-100 px-4 py-2.5 dark:border-white/[0.07]">
+                <input
+                  type="password"
+                  value={quickPwd}
+                  onChange={(e) => setQuickPwd(e.target.value)}
+                  placeholder="输入对方访问密码（连接前自动校验）..."
+                  className="flex-1 bg-transparent text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-white dark:placeholder:text-slate-500"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-[12px] font-semibold text-white hover:bg-blue-700"
+                >
+                  立即连接
+                </button>
+              </div>
+              <div className="flex items-center justify-between px-4 py-2 text-[11px] text-slate-500">
+                <span>输入 ID 与密码后按 Enter 校验并直接进入远程桌面</span>
                 <span>ESC 关闭</span>
               </div>
             </motion.form>

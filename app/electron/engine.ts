@@ -119,6 +119,11 @@ function getStorePath(): string {
   return path.join(dir, 'client-state.json');
 }
 
+export function hashDevicePassword(remoteId: string, password: string): string {
+  const cleanId = String(remoteId || '').replace(/\D/g, '');
+  return crypto.createHash('sha256').update(`${cleanId}:${String(password || '').trim()}`).digest('hex');
+}
+
 export function generateRandomPassword(length: 6 | 8 | 10 = 8): string {
   const len = length === 6 || length === 10 ? length : 8;
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -591,7 +596,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.6.1 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.7.0 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,
