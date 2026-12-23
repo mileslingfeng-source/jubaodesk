@@ -228,6 +228,10 @@ export default function App() {
 
   useEffect(() => {
     fetchCloudData();
+    const timer = window.setInterval(() => {
+      if (getStoredToken()) fetchCloudData();
+    }, 20000);
+    return () => window.clearInterval(timer);
   }, [fetchCloudData]);
 
   // Core connect flow with pre-connect password check
@@ -264,6 +268,11 @@ export default function App() {
 
         if (!verifyRes.ok || verifyRes.data.verified === false) {
           showToast(verifyRes.data.message || '访问密码不正确，请核对后重试');
+          setConnecting(false);
+          return;
+        }
+        if (verifyRes.data.hostOnline === false) {
+          showToast('目标电脑当前离线或未打开 JubaoDesk 桌面端，无法连接');
           setConnecting(false);
           return;
         }
@@ -311,6 +320,10 @@ export default function App() {
 
   const handleRecentTap = (item: RecentItem) => {
     const matched = devices.find((d) => d.remoteId.replace(/\D/g, '') === item.id);
+    if (matched && !matched.isOnline) {
+      showToast('该设备当前离线，请先在对方电脑打开 JubaoDesk');
+      return;
+    }
     if (matched?.quickPassword) {
       initiateConnect(item.id, matched.quickPassword, item.mode, matched.name);
       return;
@@ -600,26 +613,45 @@ export default function App() {
                 <div className="mt-3 space-y-2">
                   {recents.map((item) => {
                     const saved = devices.find((d) => d.remoteId.replace(/\D/g, '') === item.id);
+                    const isOffline = Boolean(saved && !saved.isOnline);
                     return (
                       <button
                         key={item.id}
                         type="button"
+                        disabled={isOffline}
                         onClick={() => handleRecentTap(item)}
-                        className="flex w-full items-center justify-between rounded-2xl border border-slate-100 bg-slate-50 px-3.5 py-3 text-left active:bg-blue-50 dark:border-white/5 dark:bg-[#0B1120] dark:active:bg-[#162544]"
+                        className={`flex w-full items-center justify-between rounded-2xl border px-3.5 py-3 text-left ${
+                          isOffline
+                            ? 'cursor-not-allowed border-slate-100 bg-slate-50/60 opacity-65 dark:border-white/5 dark:bg-[#0B1120]/60'
+                            : 'border-slate-100 bg-slate-50 active:bg-blue-50 dark:border-white/5 dark:bg-[#0B1120] dark:active:bg-[#162544]'
+                        }`}
                       >
                         <div className="flex min-w-0 items-center gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-[#162544] dark:text-sky-300">
+                          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600 dark:bg-[#162544] dark:text-sky-300">
                             <Laptop className="h-5 w-5" />
+                            {saved && (
+                              <span
+                                className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-[#0B1120] ${
+                                  saved.isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                                }`}
+                              />
+                            )}
                           </div>
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
                               <span className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-white">
                                 {saved?.name || item.alias}
                               </span>
-                              {saved?.hasQuickAccess && (
-                                <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300">
-                                  免密
+                              {isOffline ? (
+                                <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-white/10 dark:text-slate-400">
+                                  离线
                                 </span>
+                              ) : (
+                                saved?.hasQuickAccess && (
+                                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                    免密
+                                  </span>
+                                )
                               )}
                             </div>
                             <div className="font-mono text-[11.5px] text-slate-500 dark:text-slate-400">
@@ -627,8 +659,14 @@ export default function App() {
                             </div>
                           </div>
                         </div>
-                        <span className="shrink-0 text-xs font-semibold text-blue-600 dark:text-sky-400">
-                          连接 →
+                        <span
+                          className={`shrink-0 text-xs font-semibold ${
+                            isOffline
+                              ? 'text-slate-400 dark:text-slate-500'
+                              : 'text-blue-600 dark:text-sky-400'
+                          }`}
+                        >
+                          {isOffline ? '离线' : '连接 →'}
                         </span>
                       </button>
                     );
@@ -748,6 +786,15 @@ export default function App() {
                             <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-white/10 dark:text-slate-300">
                               {d.groupName || '默认分组'}
                             </span>
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                                d.isOnline
+                                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                  : 'bg-slate-100 text-slate-500 dark:bg-white/10 dark:text-slate-400'
+                              }`}
+                            >
+                              {d.isOnline ? '在线' : '离线'}
+                            </span>
                           </div>
                           <div className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
                             {formatDeviceId(d.remoteId)}
@@ -797,16 +844,26 @@ export default function App() {
                         </button>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          initiateConnect(d.remoteId, d.quickPassword || '', 'desktop', d.name)
-                        }
-                        className="flex items-center gap-1 rounded-xl bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white active:scale-95"
-                      >
-                        <Zap className="h-3.5 w-3.5" />
-                        {d.hasQuickAccess ? '快速连接' : '连接'}
-                      </button>
+                      {d.isOnline ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            initiateConnect(d.remoteId, d.quickPassword || '', 'desktop', d.name)
+                          }
+                          className="flex items-center gap-1 rounded-xl bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white active:scale-95"
+                        >
+                          <Zap className="h-3.5 w-3.5" />
+                          {d.hasQuickAccess ? '快速连接' : '连接'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          className="flex cursor-not-allowed items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-1.5 text-xs font-semibold text-slate-400 dark:border-white/10 dark:bg-white/5 dark:text-slate-500"
+                        >
+                          设备离线
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

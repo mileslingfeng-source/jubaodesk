@@ -229,7 +229,7 @@ class WsConn {
   }
 }
 
-export function attachMobileWsRelay(server, { verifyHostAuth }) {
+export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange } = {}) {
   // Periodic keepalive ping
   const timer = setInterval(() => {
     const now = Date.now();
@@ -307,6 +307,13 @@ export function attachMobileWsRelay(server, { verifyHostAuth }) {
           prev.close(1000, 'replaced');
         }
         hosts.set(deviceId, conn);
+        if (onHostStatusChange) {
+          try {
+            onHostStatusChange(deviceId, true);
+          } catch {
+            // ignore
+          }
+        }
         conn.sendText({ type: 'host_ready', deviceId });
 
         conn.onBinary = (buf) => {
@@ -324,7 +331,16 @@ export function attachMobileWsRelay(server, { verifyHostAuth }) {
           }
         };
         conn.onClose = () => {
-          if (hosts.get(deviceId) === conn) hosts.delete(deviceId);
+          if (hosts.get(deviceId) === conn) {
+            hosts.delete(deviceId);
+            if (onHostStatusChange) {
+              try {
+                onHostStatusChange(deviceId, false);
+              } catch {
+                // ignore
+              }
+            }
+          }
           if (conn.peer && !conn.peer.closed) {
             conn.peer.sendText({ type: 'session_end', reason: '目标主机已断开连接' });
             conn.peer.peer = null;

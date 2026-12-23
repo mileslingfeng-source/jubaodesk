@@ -107,12 +107,22 @@ export function MobileRemoteSession({
       }
     }, 5000);
 
+    let gotFirstFrame = false;
+    const firstFrameTimer = window.setTimeout(() => {
+      if (!gotFirstFrame) {
+        setConnState((prev) => (prev === 'streaming' ? prev : 'error'));
+        setStatusMsg('等待目标电脑画面超时，请确认电脑已解锁桌面且已打开最新版 JubaoDesk');
+      }
+    }, 10000);
+
     ws.onopen = () => {
       setStatusMsg('已连接中继，等待桌面首帧画面...');
     };
 
     ws.onmessage = (evt) => {
       if (evt.data instanceof Blob) {
+        gotFirstFrame = true;
+        window.clearTimeout(firstFrameTimer);
         const nextUrl = URL.createObjectURL(evt.data);
         const oldUrl = prevUrlRef.current;
         prevUrlRef.current = nextUrl;
@@ -153,6 +163,7 @@ export function MobileRemoteSession({
 
     return () => {
       window.clearInterval(pingTimer);
+      window.clearTimeout(firstFrameTimer);
       try {
         ws.close();
       } catch {

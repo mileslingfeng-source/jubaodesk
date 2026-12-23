@@ -414,7 +414,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.8.1');
+  desktopTelemetry.init(app.getVersion() || '1.8.2');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -433,7 +433,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.1',
+    getAppVersion: () => app.getVersion() || '1.8.2',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -527,7 +527,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.1',
+    version: app.getVersion() || '1.8.2',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -541,7 +541,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.1';
+  const currentVersion = app.getVersion() || '1.8.2';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;

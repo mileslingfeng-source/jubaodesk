@@ -532,6 +532,15 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                           <span className="rounded-lg border border-slate-200 bg-slate-100/80 px-2.5 py-1 text-[11px] font-medium text-slate-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-400">
                             当前主机
                           </span>
+                        ) : !dev.isOnline ? (
+                          <button
+                            type="button"
+                            disabled
+                            title="目标设备当前离线，请先在对方电脑打开 JubaoDesk"
+                            className="cursor-not-allowed rounded-lg border border-slate-200 bg-slate-100 px-3 py-1 text-[11px] font-medium text-slate-400 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-500"
+                          >
+                            设备离线
+                          </button>
                         ) : (
                           <button
                             onClick={() => handleDeviceConnect(dev, 'desktop')}

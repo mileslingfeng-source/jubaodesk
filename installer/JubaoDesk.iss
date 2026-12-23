@@ -1,7 +1,7 @@
-; JubaoDesk Pro Remote Control v1.8.1 - Standalone Windows x64 Installer (Inno Setup 6)
+; JubaoDesk Pro Remote Control v1.8.2 - Standalone Windows x64 Installer (Inno Setup 6)
 #define MyAppName "JubaoDesk 远程控制"
 #define MyAppEnName "JubaoDesk"
-#define MyAppVersion "1.8.1"
+#define MyAppVersion "1.8.2"
 #define MyAppPublisher "JubaoDesk"
 
 [Setup]
@@ -17,7 +17,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
-OutputBaseFilename=JubaoDesk-Setup-1.8.1-x64
+OutputBaseFilename=JubaoDesk-Setup-1.8.2-x64
 SetupIconFile=..\assets\jubaodesk.ico
 UninstallDisplayIcon={app}\jubaodesk.ico
 WizardStyle=modern
@@ -27,9 +27,9 @@ Compression=lzma2/fast
 SolidCompression=no
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=1.8.1.0
+VersionInfoVersion=1.8.2.0
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription=JubaoDesk 远程控制桌面客户端安装程序 v1.8.1 (x64)
+VersionInfoDescription=JubaoDesk 远程控制桌面客户端安装程序 v1.8.2 (x64)
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 
@@ -70,7 +70,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 Source: "..\assets\jubaodesk.ico"; DestDir: "{app}"; Flags: ignoreversion
-; Complete standalone JubaoDesk v1.8.1 Desktop App + Embedded Remote Engine
+; Complete standalone JubaoDesk v1.8.2 Desktop App + Embedded Remote Engine
 Source: "..\stage_v120\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Silent transport + password-approval config
 Source: "..\payload_config\RustDesk2.toml"; DestDir: "{win}\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config"; Flags: ignoreversion
@@ -84,8 +84,8 @@ Type: filesandordirs; Name: "{autoprograms}\RustDesk"
 Type: filesandordirs; Name: "{userprograms}\RustDesk"
 
 [Icons]
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\JubaoDesk.exe"; IconFilename: "{app}\jubaodesk.ico"; Tasks: desktopicon; Comment: "JubaoDesk 远程控制 v1.8.1"
-Name: "{group}\{#MyAppName}"; Filename: "{app}\JubaoDesk.exe"; IconFilename: "{app}\jubaodesk.ico"; Comment: "JubaoDesk 远程控制 v1.8.1"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\JubaoDesk.exe"; IconFilename: "{app}\jubaodesk.ico"; Tasks: desktopicon; Comment: "JubaoDesk 远程控制 v1.8.2"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\JubaoDesk.exe"; IconFilename: "{app}\jubaodesk.ico"; Comment: "JubaoDesk 远程控制 v1.8.2"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
@@ -94,7 +94,7 @@ Filename: "{cmd}"; Parameters: "/c rmdir ""{autopf}\RustDesk"" 2>nul & mklink /J
 Filename: "{sys}\sc.exe"; Parameters: "stop RustDesk"; Flags: runhidden waituntilterminated; StatusMsg: "正在配置后台远程控制服务..."
 Filename: "{sys}\sc.exe"; Parameters: "delete RustDesk"; Flags: runhidden waituntilterminated; StatusMsg: "正在配置后台远程控制服务..."
 Filename: "{sys}\sc.exe"; Parameters: "create RustDesk binPath= ""\""{autopf}\RustDesk\rustdesk.exe\"" --service"" start= auto DisplayName= ""JubaoDesk Service"""; Flags: runhidden waituntilterminated; StatusMsg: "正在注册后台远程控制服务..."
-Filename: "{sys}\sc.exe"; Parameters: "description RustDesk ""JubaoDesk 远程控制后台服务 v1.8.1"""; Flags: runhidden waituntilterminated; StatusMsg: "正在注册后台远程控制服务..."
+Filename: "{sys}\sc.exe"; Parameters: "description RustDesk ""JubaoDesk 远程控制后台服务 v1.8.2"""; Flags: runhidden waituntilterminated; StatusMsg: "正在注册后台远程控制服务..."
 Filename: "{sys}\sc.exe"; Parameters: "start RustDesk"; Flags: runhidden waituntilterminated; StatusMsg: "正在启动远程控制后台服务..."
 Filename: "{app}\JubaoDesk.exe"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 

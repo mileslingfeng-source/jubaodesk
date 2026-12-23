@@ -606,7 +606,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.8.1 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.8.2 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

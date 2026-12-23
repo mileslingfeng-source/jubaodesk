@@ -1,20 +1,12 @@
 import tls from 'node:tls';
 import net from 'node:net';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import os from 'node:os';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { clipboard, desktopCapturer, screen } from 'electron';
 
-function logHost(msg: string): void {
-  try {
-    const dir = path.join(process.env.APPDATA || os.homedir(), 'JubaoDesk');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(path.join(dir, 'mobile-host.log'), `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
-  } catch {
-    // ignore
-  }
+function logHost(_msg: string): void {
+  // no-op in production to guarantee zero sync disk I/O blocking main thread
 }
 
 export interface MobileHostCallbacks {
@@ -537,9 +529,19 @@ export class MobileRemoteHost {
         { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
       );
       let firstLogged = false;
+      let gdiErrCount = 0;
       proc.stderr.on('data', (d: Buffer) => {
         const s = d.toString('utf8').trim();
-        if (s && !s.startsWith('#< CLIXML')) logHost(`capture stderr: ${s.slice(0, 300)}`);
+        if (!s || s.startsWith('#< CLIXML')) return;
+        gdiErrCount += 1;
+        if (gdiErrCount >= 5 && !firstLogged && this.streaming) {
+          this.sendJson({
+            type: 'error',
+            code: 'SCREEN_UNAVAILABLE',
+            message: '目标电脑当前处于锁屏或屏幕休眠状态，暂无法采集画面，请解锁电脑桌面后重试',
+          });
+          this.stopStreaming(true);
+        }
       });
       proc.stdout.on('data', (chunk: Buffer) => {
         if (!this.streaming) return;

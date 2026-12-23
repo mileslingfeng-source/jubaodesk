@@ -61,8 +61,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.8.1',
-  buildSha: process.env.BUILD_SHA || 'prod-1.8.1',
+  version: '1.8.2',
+  buildSha: process.env.BUILD_SHA || 'prod-1.8.2',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -101,7 +101,7 @@ process.on('unhandledRejection', async (reason) => {
 
 const PORT = Number(process.env.PORT || 3800);
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB DoS guard
-const DEVICE_ONLINE_TTL_MS = 90 * 1000;
+const DEVICE_ONLINE_TTL_MS = 45 * 1000;
 const geoCache = new Map();
 const loginFailMap = new Map(); // key -> { count, resetAt }
 const verifyFailMap = new Map(); // key -> { count, resetAt }
@@ -422,8 +422,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
       recordDownloadEvent(db, {
-        version: body.version || '1.8.1',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.8.1-x64.exe',
+        version: body.version || '1.8.2',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.8.2-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -478,14 +478,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.1', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.2', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.8.1',
-        minSupportedVersion: '1.8.1',
+        latestVersion: '1.8.2',
+        minSupportedVersion: '1.8.2',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -983,7 +983,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.8.1'),
+        appVersion: String(body.version || '1.8.2'),
         ip,
         geo,
       });
@@ -1120,22 +1120,26 @@ const server = http.createServer(async (req, res) => {
            LIMIT ? OFFSET ?`
         )
         .all(...params, pageSize, offset);
-      const devices = rows.map((r) => ({
-        id: r.id,
-        groupId: r.group_id,
-        groupName: r.group_name || '未分组',
-        name: r.name,
-        remoteId: r.remote_id,
-        quickPassword: decryptText(r.quick_password_enc),
-        hasQuickAccess: Boolean(r.has_quick_access && r.quick_password_enc),
-        isFavorite: Boolean(r.is_favorite),
-        description: r.description || '',
-        osName: r.os_name || 'Windows',
-        hostname: r.hostname || '',
-        isOnline: Boolean(r.is_online),
-        lastSeenAt: r.last_seen_at,
-        createdAt: r.created_at,
-      }));
+      const devices = rows.map((r) => {
+        const wsLive = isHostWsOnline(r.remote_id);
+        return {
+          id: r.id,
+          groupId: r.group_id,
+          groupName: r.group_name || '未分组',
+          name: r.name,
+          remoteId: r.remote_id,
+          quickPassword: decryptText(r.quick_password_enc),
+          hasQuickAccess: Boolean(r.has_quick_access && r.quick_password_enc),
+          isFavorite: Boolean(r.is_favorite),
+          description: r.description || '',
+          osName: r.os_name || 'Windows',
+          hostname: r.hostname || '',
+          isOnline: Boolean(r.is_online) || wsLive,
+          mobileReady: wsLive,
+          lastSeenAt: r.last_seen_at,
+          createdAt: r.created_at,
+        };
+      });
       const groups = db.prepare('SELECT id, name FROM device_groups WHERE user_id = ? ORDER BY id ASC').all(user.id);
       return sendJson(res, 200, {
         devices,
@@ -1198,10 +1202,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, id: existing.id, upserted: true, message: '该设备已存在，已同步更新信息' });
       }
 
+      const initialOnline = isHostWsOnline(remoteId) ? 1 : 0;
       const ins = db
         .prepare(
           `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           user.id,
@@ -1213,6 +1218,7 @@ const server = http.createServer(async (req, res) => {
           String(body.description || ''),
           String(body.osName || 'Windows'),
           String(body.hostname || name),
+          initialOnline,
           now,
           now
         );
@@ -1858,6 +1864,14 @@ attachMobileWsRelay(server, {
     const a = Buffer.from(row.host_secret_hash, 'utf8');
     const b = Buffer.from(incomingHash, 'utf8');
     return a.length === b.length && crypto.timingSafeEqual(a, b);
+  },
+  onHostStatusChange(deviceId, online) {
+    const now = new Date().toISOString();
+    if (online) {
+      db.prepare('UPDATE devices SET is_online = 1, last_seen_at = ? WHERE remote_id = ?').run(now, deviceId);
+    } else {
+      db.prepare('UPDATE devices SET is_online = 0 WHERE remote_id = ?').run(deviceId);
+    }
   },
 });
 
