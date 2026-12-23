@@ -205,13 +205,26 @@ jobs:
           BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.jubaodesk.mobile' }}
           VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.1' }}
         run: |
+          python3 - <<'PY'
+          import os, re
+          pbx_path = "ios/App/App.xcodeproj/project.pbxproj"
+          txt = open(pbx_path, "r", encoding="utf-8").read()
+          bid = os.environ["BUNDLE_ID"]
+          def patch_settings(m):
+              block = m.group(0)
+              if "INFOPLIST_FILE = App/Info.plist;" not in block:
+                  return block
+              return re.sub(r'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;', f'PRODUCT_BUNDLE_IDENTIFIER = {bid};', block)
+          txt = re.sub(r'buildSettings = \{[^}]*\};', patch_settings, txt)
+          open(pbx_path, "w", encoding="utf-8").write(txt)
+          PY
+
           cd ios/App
           xcodebuild -workspace App.xcworkspace \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath "$RUNNER_TEMP/dd" \
-            PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
