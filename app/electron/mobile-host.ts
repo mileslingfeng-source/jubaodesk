@@ -1,9 +1,21 @@
 import tls from 'node:tls';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import os from 'node:os';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { clipboard, desktopCapturer, screen } from 'electron';
+
+function logHost(msg: string): void {
+  try {
+    const dir = path.join(process.env.APPDATA || os.homedir(), 'JubaoDesk');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'mobile-host.log'), `[${new Date().toISOString()}] ${msg}\n`, 'utf8');
+  } catch {
+    // ignore
+  }
+}
 
 export interface MobileHostCallbacks {
   getDeviceId: () => Promise<string>;
@@ -43,7 +55,11 @@ function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
   return Buffer.concat([header, masked]);
 }
 
-const PS_INPUT_INIT = `
+function psEncoded(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+const PS_INPUT_SCRIPT = `
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -111,6 +127,56 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 `;
 
+function buildPsCaptureScript(targetW: number, jpegQuality: number, intervalMs: number): string {
+  return `
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class JbDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+}
+"@
+[JbDpi]::SetProcessDPIAware() | Out-Null
+$sw = [JbDpi]::GetSystemMetrics(0)
+$sh = [JbDpi]::GetSystemMetrics(1)
+if ($sw -le 0) { $sw = 1920 }
+if ($sh -le 0) { $sh = 1080 }
+$tw = ${targetW}
+if ($tw -gt $sw) { $tw = $sw }
+$th = [int]([Math]::Max(240, [Math]::Round($tw * $sh / $sw)))
+$bmp = New-Object System.Drawing.Bitmap($sw, $sh)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$scaled = New-Object System.Drawing.Bitmap($tw, $th)
+$g2 = [System.Drawing.Graphics]::FromImage($scaled)
+$g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+$ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]${jpegQuality})
+$stdout = [Console]::OpenStandardOutput()
+$ms = New-Object System.IO.MemoryStream
+while ($true) {
+  try {
+    $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+    $g2.DrawImage($bmp, 0, 0, $tw, $th)
+    $ms.SetLength(0)
+    $scaled.Save($ms, $enc, $ep)
+    $bytes = $ms.ToArray()
+    $n = $bytes.Length
+    $lenBuf = [BitConverter]::GetBytes([int]$n)
+    $stdout.Write($lenBuf, 0, 4)
+    $stdout.Write($bytes, 0, $n)
+    $stdout.Flush()
+  } catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    Start-Sleep -Milliseconds 300
+  }
+  Start-Sleep -Milliseconds ${intervalMs}
+}
+`;
+}
+
 const HOTKEY_MAP: Record<string, number[]> = {
   Esc: [0x1b],
   Win: [0x5b],
@@ -131,7 +197,7 @@ const HOTKEY_MAP: Record<string, number[]> = {
   'Alt+F4': [0x12, 0x73],
   'Win+D': [0x5b, 0x44],
   'Ctrl+Shift+Esc': [0x11, 0x10, 0x1b],
-  'Ctrl+Alt+Del': [0x11, 0x10, 0x1b], // opens Task Manager safely without SAS elevation block
+  'Ctrl+Alt+Del': [0x11, 0x10, 0x1b],
 };
 
 export class MobileRemoteHost {
@@ -145,9 +211,13 @@ export class MobileRemoteHost {
   private streaming = false;
   private streamMode: 'desktop' | 'file' | 'view' = 'desktop';
   private streamQuality: 'auto' | 'best' | 'speed' = 'auto';
-  private streamLoopTimer: NodeJS.Timeout | null = null;
-  private captureBusy = false;
   private inputProc: ChildProcessWithoutNullStreams | null = null;
+  private captureProc: ChildProcessWithoutNullStreams | null = null;
+  private capBuf = Buffer.alloc(0);
+  private wgcTimer: NodeJS.Timeout | null = null;
+  private wgcBusy = false;
+  private wgcFirstLogged = false;
+  private wgcFailCount = 0;
 
   constructor(cb: MobileHostCallbacks) {
     this.cb = cb;
@@ -234,7 +304,7 @@ export class MobileRemoteHost {
     let handshakeDone = false;
     let headerBuf = Buffer.alloc(0);
 
-    sock.on('connect', () => {
+    const sendUpgrade = () => {
       const req =
         `GET ${path} HTTP/1.1\r\n` +
         `Host: ${apiUrl.host}\r\n` +
@@ -244,7 +314,10 @@ export class MobileRemoteHost {
         `Sec-WebSocket-Key: ${wsKey}\r\n` +
         `Sec-WebSocket-Version: 13\r\n\r\n`;
       sock.write(req);
-    });
+    };
+
+    if (isTls) sock.on('secureConnect', sendUpgrade);
+    else sock.on('connect', sendUpgrade);
 
     sock.on('data', (chunk: Buffer) => {
       if (!handshakeDone) {
@@ -327,7 +400,6 @@ export class MobileRemoteHost {
       this.rxBuf = this.rxBuf.subarray(totalLen);
 
       if (opcode === 0x9) {
-        // Ping -> Pong
         if (this.socket && !this.socket.destroyed) {
           this.socket.write(encodeClientFrame(0xa, payload));
         }
@@ -363,19 +435,11 @@ export class MobileRemoteHost {
       this.stopStreaming(true);
       return;
     }
-    if (type === 'quality') {
-      const q = msg.quality;
-      if (q === 'auto' || q === 'best' || q === 'speed') {
-        this.streamQuality = q;
-      }
-      return;
-    }
     if (type === 'ping') {
       this.sendJson({ type: 'pong', ts: msg.ts });
       return;
     }
 
-    // Input control commands (disabled in view-only mode)
     if (!this.streaming || this.streamMode === 'view') return;
     if (process.platform !== 'win32') return;
 
@@ -410,7 +474,7 @@ export class MobileRemoteHost {
       if (text) {
         try {
           clipboard.writeText(text);
-          this.sendInputCommand('KEYS|17,86'); // Ctrl+V
+          this.sendInputCommand('KEYS|17,86');
         } catch {
           // ignore
         }
@@ -423,13 +487,12 @@ export class MobileRemoteHost {
     try {
       const proc = spawn(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', '-'],
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', psEncoded(PS_INPUT_SCRIPT)],
         { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] }
       );
       proc.on('exit', () => {
         if (this.inputProc === proc) this.inputProc = null;
       });
-      proc.stdin.write(PS_INPUT_INIT + '\n');
       this.inputProc = proc;
     } catch {
       this.inputProc = null;
@@ -456,8 +519,75 @@ export class MobileRemoteHost {
     }
   }
 
+  private startCaptureHelper(): void {
+    this.killCaptureHelper();
+    if (process.platform !== 'win32') return;
+    const targetW = this.streamQuality === 'best' ? 1440 : this.streamQuality === 'speed' ? 854 : 1152;
+    const jpegQ = this.streamQuality === 'best' ? 72 : this.streamQuality === 'speed' ? 48 : 60;
+    const intervalMs = this.streamQuality === 'best' ? 90 : 75;
+
+    const script = buildPsCaptureScript(targetW, jpegQ, intervalMs);
+    this.capBuf = Buffer.alloc(0);
+
+    try {
+      logHost(`startCaptureHelper targetW=${targetW} jpegQ=${jpegQ} intervalMs=${intervalMs}`);
+      const proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', psEncoded(script)],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let firstLogged = false;
+      proc.stderr.on('data', (d: Buffer) => {
+        const s = d.toString('utf8').trim();
+        if (s && !s.startsWith('#< CLIXML')) logHost(`capture stderr: ${s.slice(0, 300)}`);
+      });
+      proc.stdout.on('data', (chunk: Buffer) => {
+        if (!this.streaming) return;
+        this.capBuf = this.capBuf.length === 0 ? chunk : Buffer.concat([this.capBuf, chunk]);
+        while (this.capBuf.length >= 4) {
+          const frameLen = this.capBuf.readUInt32LE(0);
+          if (frameLen === 0 || frameLen > 2 * 1024 * 1024) {
+            logHost(`capture bad frameLen=${frameLen}, resetting buffer`);
+            this.capBuf = Buffer.alloc(0);
+            break;
+          }
+          if (this.capBuf.length < 4 + frameLen) break;
+          const frame = Buffer.from(this.capBuf.subarray(4, 4 + frameLen));
+          this.capBuf = this.capBuf.subarray(4 + frameLen);
+          if (!firstLogged) {
+            firstLogged = true;
+            logHost(`capture first JPEG frame bytes=${frame.length} hdr=${frame.subarray(0, 2).toString('hex')}`);
+          }
+          this.sendBinary(frame);
+        }
+      });
+      proc.on('exit', (code) => {
+        logHost(`captureProc exited code=${code}`);
+        if (this.captureProc === proc) this.captureProc = null;
+      });
+      this.captureProc = proc;
+    } catch (err) {
+      logHost(`captureProc spawn error: ${String(err)}`);
+      this.captureProc = null;
+    }
+  }
+
+  private killCaptureHelper(): void {
+    if (this.captureProc) {
+      try {
+        this.captureProc.kill();
+      } catch {
+        // ignore
+      }
+      this.captureProc = null;
+    }
+    this.capBuf = Buffer.alloc(0);
+  }
+
   private startStreaming(clientName: string, mode: 'desktop' | 'file' | 'view'): void {
     this.streaming = true;
+    this.wgcFirstLogged = false;
+    this.wgcFailCount = 0;
     if (mode !== 'view' && process.platform === 'win32') {
       this.ensureInputHelper();
     }
@@ -474,59 +604,80 @@ export class MobileRemoteHost {
       mode,
     });
 
-    if (this.streamLoopTimer) clearTimeout(this.streamLoopTimer);
-    this.scheduleNextFrame(10);
+    logHost(`startStreaming WGC primary real=${realW}x${realH} quality=${this.streamQuality}`);
+    this.scheduleWgcFrame(10);
   }
 
-  private stopStreaming(notify: boolean): void {
-    this.streaming = false;
-    if (this.streamLoopTimer) {
-      clearTimeout(this.streamLoopTimer);
-      this.streamLoopTimer = null;
-    }
-    if (notify) {
-      this.cb.onSessionEnd();
-    }
-  }
-
-  private scheduleNextFrame(delayMs: number): void {
+  private scheduleWgcFrame(delayMs: number): void {
     if (!this.streaming) return;
-    this.streamLoopTimer = setTimeout(() => {
-      this.captureAndSendFrame().finally(() => {
-        if (this.streaming) {
-          const interval = this.streamQuality === 'best' ? 95 : this.streamQuality === 'speed' ? 85 : 80;
-          this.scheduleNextFrame(interval);
+    if (this.wgcTimer) clearTimeout(this.wgcTimer);
+    this.wgcTimer = setTimeout(() => {
+      this.captureWgcFrame().finally(() => {
+        if (this.streaming && !this.captureProc) {
+          const interval = this.streamQuality === 'best' ? 95 : 75;
+          this.scheduleWgcFrame(interval);
         }
       });
     }, delayMs);
   }
 
-  private async captureAndSendFrame(): Promise<void> {
-    if (!this.streaming || !this.connected || this.captureBusy) return;
+  private async captureWgcFrame(): Promise<void> {
+    if (!this.streaming || !this.connected || this.wgcBusy) return;
     if (this.socket && this.socket.writableLength > 256 * 1024) return;
-    this.captureBusy = true;
+    this.wgcBusy = true;
     try {
       const disp = screen.getPrimaryDisplay();
       const aspect = disp.size.width / Math.max(1, disp.size.height);
-      const targetW =
-        this.streamQuality === 'best' ? 1440 : this.streamQuality === 'speed' ? 854 : 1152;
-      const targetH = Math.max(360, Math.round(targetW / aspect));
-      const jpegQ = this.streamQuality === 'best' ? 74 : this.streamQuality === 'speed' ? 48 : 60;
+      const targetW = this.streamQuality === 'best' ? 1440 : this.streamQuality === 'speed' ? 854 : 1152;
+      const targetH = Math.max(320, Math.round(targetW / aspect));
+      const jpegQ = this.streamQuality === 'best' ? 72 : this.streamQuality === 'speed' ? 48 : 60;
 
       const sources = await desktopCapturer.getSources({
         types: ['screen'],
         thumbnailSize: { width: targetW, height: targetH },
         fetchWindowIcons: false,
       });
-      if (!sources || sources.length === 0 || !this.streaming) return;
-      const jpg = sources[0].thumbnail.toJPEG(jpegQ);
-      if (jpg && jpg.length > 0) {
-        this.sendBinary(jpg);
+      if (!sources || sources.length === 0 || !this.streaming) {
+        this.wgcFailCount += 1;
+        logHost(`WGC returned empty sources (count=${this.wgcFailCount})`);
+      } else {
+        const jpg = sources[0].thumbnail.toJPEG(jpegQ);
+        if (jpg && jpg.length > 0) {
+          this.wgcFailCount = 0;
+          if (!this.wgcFirstLogged) {
+            this.wgcFirstLogged = true;
+            logHost(`WGC first JPEG frame bytes=${jpg.length} size=${sources[0].thumbnail.getSize().width}x${sources[0].thumbnail.getSize().height}`);
+          }
+          this.sendBinary(jpg);
+        } else {
+          this.wgcFailCount += 1;
+          logHost(`WGC empty thumbnail JPEG (count=${this.wgcFailCount})`);
+        }
       }
-    } catch {
-      // non-fatal single frame drop
+      if (this.wgcFailCount >= 3 && !this.captureProc) {
+        logHost('WGC failed 3 times, falling back to GDI+ capture helper');
+        this.startCaptureHelper();
+      }
+    } catch (err) {
+      this.wgcFailCount += 1;
+      logHost(`WGC error (${this.wgcFailCount}): ${String(err)}`);
+      if (this.wgcFailCount >= 3 && !this.captureProc) {
+        this.startCaptureHelper();
+      }
     } finally {
-      this.captureBusy = false;
+      this.wgcBusy = false;
+    }
+  }
+
+  private stopStreaming(notify: boolean): void {
+    this.streaming = false;
+    if (this.wgcTimer) {
+      clearTimeout(this.wgcTimer);
+      this.wgcTimer = null;
+    }
+    this.killCaptureHelper();
+    if (notify) {
+      this.cb.onSessionEnd();
     }
   }
 }
