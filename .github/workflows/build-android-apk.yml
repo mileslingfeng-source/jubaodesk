@@ -1,0 +1,175 @@
+name: Build Android APK (JubaoDesk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Android APK 版本号'
+        required: false
+        default: '1.8.0'
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-android-apk.yml'
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm install
+          npm run build
+
+      - name: Generate & sync Capacitor Android native project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android permissions, version & app icons
+        env:
+          VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.0' }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 -m pip install --quiet Pillow || true
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          # 1. Patch AndroidManifest.xml with required permissions
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          manifest = manifest_path.read_text(encoding="utf-8")
+
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.VIBRATE",
+              "android.permission.WAKE_LOCK",
+          ]
+          for p in perms:
+              tag = f'<uses-permission android:name="{p}" />'
+              if p not in manifest:
+                  manifest = manifest.replace("</manifest>", f"    {tag}\n</manifest>")
+
+          manifest_path.write_text(manifest, encoding="utf-8")
+
+          # 2. Patch versionCode & versionName in android/app/build.gradle
+          gradle_path = Path("android/app/build.gradle")
+          gradle = gradle_path.read_text(encoding="utf-8")
+          ver_name = os.environ.get("VERSION_NAME", "1.8.0")
+          ver_code = str(180 + int(os.environ.get("RUN_NUMBER", "1")))
+          gradle = re.sub(r"versionCode\s+\d+", f"versionCode {ver_code}", gradle)
+          gradle = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', gradle)
+          gradle_path.write_text(gradle, encoding="utf-8")
+
+          # 3. Generate launcher icons from brand logo
+          icon_src = Path("../assets/jubaodesk.png")
+          if not icon_src.exists():
+              icon_src = Path("src/assets/logo.png")
+          if icon_src.exists():
+              from PIL import Image
+              img = Image.open(icon_src).convert("RGBA")
+              sizes = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              fg_sizes = {
+                  "mipmap-mdpi": 108,
+                  "mipmap-hdpi": 162,
+                  "mipmap-xhdpi": 216,
+                  "mipmap-xxhdpi": 324,
+                  "mipmap-xxxhdpi": 432,
+              }
+              res_root = Path("android/app/src/main/res")
+              for folder, sz in sizes.items():
+                  d = res_root / folder
+                  d.mkdir(parents=True, exist_ok=True)
+                  resized = img.resize((sz, sz), Image.LANCZOS)
+                  resized.save(d / "ic_launcher.png")
+                  resized.save(d / "ic_launcher_round.png")
+              for folder, sz in fg_sizes.items():
+                  d = res_root / folder
+                  d.mkdir(parents=True, exist_ok=True)
+                  canvas = Image.new("RGBA", (sz, sz), (255, 255, 255, 255))
+                  inner = int(sz * 0.72)
+                  fg = img.resize((inner, inner), Image.LANCZOS)
+                  off = (sz - inner) // 2
+                  canvas.paste(fg, (off, off), fg)
+                  canvas.save(d / "ic_launcher_foreground.png")
+              print("Generated full Android mipmap launcher icons from JubaoDesk logo")
+          PY
+
+      - name: Build & Sign Release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.0' }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_APK="$RUNNER_TEMP/JubaoDesk-${VERSION_NAME}.apk"
+          KS_PATH="$RUNNER_TEMP/jubaodesk-release.jks"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            KS_PASS="${KEYSTORE_PASS:-jubaodesk2026}"
+            ALIAS="${KEY_ALIAS:-jubaodesk}"
+            K_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            KS_PASS="jubaodesk2026release"
+            ALIAS="jubaodesk"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore "$KS_PATH" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=JubaoDesk, OU=Mobile, O=JubaoDesk, L=HongKong, ST=HK, C=CN"
+          fi
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -v 4 "$UNSIGNED_APK" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" \
+            --out "$SIGNED_APK" \
+            "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          ls -lh "$SIGNED_APK"
+
+      - name: Upload JubaoDesk Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JubaoDesk-Android-APK
+          path: ${{ runner.temp }}/JubaoDesk-*.apk
+          retention-days: 30

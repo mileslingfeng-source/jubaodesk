@@ -1,0 +1,239 @@
+name: Build iOS IPA (JubaoDesk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'iOS IPA 版本号'
+        required: false
+        default: '1.8.0'
+      bundle_id:
+        description: 'Apple App ID / Bundle Identifier (签名打包时需与描述文件一致)'
+        required: false
+        default: 'com.jubaodesk.mobile'
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-ios-ipa.yml'
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15-intel
+    defaults:
+      run:
+        working-directory: mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm install
+          npm run build
+
+      - name: Generate & sync Capacitor iOS native project
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || secrets.IOS_BUNDLE_ID || 'com.jubaodesk.mobile' }}
+        run: |
+          if [ ! -d "ios" ]; then
+            npx cap add ios
+          fi
+          sed -i '' "s/com.jubaodesk.mobile/${BUNDLE_ID}/g" capacitor.config.ts || true
+          npx cap sync ios
+
+      - name: Configure iOS Info.plist & AppIcon
+        env:
+          VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.0' }}
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string JubaoDesk 需要访问局域网以连接附近主机并建立低延迟远程会话" "$PLIST" || \
+          /usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription JubaoDesk 需要访问局域网以连接附近主机并建立低延迟远程会话" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName JubaoDesk" "$PLIST" || \
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string JubaoDesk" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION_NAME}" "$PLIST" || \
+          /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${VERSION_NAME}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-180}" "$PLIST" || \
+          /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${GITHUB_RUN_NUMBER:-180}" "$PLIST"
+
+          python3 -m venv "$RUNNER_TEMP/iconvenv"
+          "$RUNNER_TEMP/iconvenv/bin/pip" install --quiet Pillow
+          "$RUNNER_TEMP/iconvenv/bin/python" - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+
+          src = Path("../assets/jubaodesk.png")
+          if not src.exists():
+              src = Path("src/assets/logo.png")
+          appicon = Path("ios/App/App/Assets.xcassets/AppIcon.appiconset")
+          if src.exists() and appicon.exists():
+              fg = Image.open(src).convert("RGBA")
+              bg = Image.new("RGBA", fg.size, (255, 255, 255, 255))
+              flat = Image.alpha_composite(bg, fg).convert("RGB")
+              for png in appicon.glob("*.png"):
+                  try:
+                      sz = Image.open(png).size
+                      flat.resize(sz, Image.LANCZOS).save(png, format="PNG")
+                  except Exception:
+                      pass
+              flat.resize((1024, 1024), Image.LANCZOS).save(appicon / "AppIcon-512@2x.png", format="PNG")
+              print("Updated iOS AppIcon.appiconset from JubaoDesk logo")
+          PY
+
+      - name: Detect Apple Signing Mode & Import Certificate (if configured)
+        id: signing
+        env:
+          P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          PROVISION_BASE64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$P12_BASE64" ] || [ -z "$PROVISION_BASE64" ] || [ -z "$TEAM_ID" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Ad-Hoc secrets not set; building Unsigned Sideloadable .ipa (compatible with Sideloadly/AltStore/TrollStore)"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASS=$(openssl rand -hex 12)
+          P12_PATH=$RUNNER_TEMP/dist.p12
+          PP_PATH=$RUNNER_TEMP/adhoc.mobileprovision
+
+          echo "$P12_BASE64" | base64 --decode > "$P12_PATH"
+          echo "$PROVISION_BASE64" | base64 --decode > "$PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          PP_PLIST=$(security cms -D -i "$PP_PATH")
+          PP_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< "$PP_PLIST")
+          PP_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" /dev/stdin <<< "$PP_PLIST")
+          cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$PP_UUID".mobileprovision
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "pp_uuid=$PP_UUID" >> "$GITHUB_OUTPUT"
+          echo "pp_name=$PP_NAME" >> "$GITHUB_OUTPUT"
+          echo "Imported Provisioning Profile: $PP_NAME ($PP_UUID)"
+
+      - name: Build Signed Ad-Hoc IPA
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || secrets.IOS_BUNDLE_ID || 'com.jubaodesk.mobile' }}
+          PP_NAME: ${{ steps.signing.outputs.pp_name }}
+          VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.0' }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          pbx_path = "ios/App/App.xcodeproj/project.pbxproj"
+          txt = open(pbx_path, "r", encoding="utf-8").read()
+          team = os.environ["TEAM_ID"]
+          bid = os.environ["BUNDLE_ID"]
+          pp = os.environ["PP_NAME"]
+
+          def patch_settings(m):
+              block = m.group(0)
+              if "INFOPLIST_FILE = App/Info.plist;" not in block:
+                  return block
+              block = re.sub(r'PRODUCT_BUNDLE_IDENTIFIER = [^;]+;', f'PRODUCT_BUNDLE_IDENTIFIER = {bid};', block)
+              extra = (
+                  f'\t\t\t\tCODE_SIGN_STYLE = Manual;\n'
+                  f'\t\t\t\tDEVELOPMENT_TEAM = {team};\n'
+                  f'\t\t\t\t"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";\n'
+                  f'\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "{pp}";\n'
+              )
+              return block.replace("INFOPLIST_FILE = App/Info.plist;", "INFOPLIST_FILE = App/Info.plist;\n" + extra, 1)
+
+          txt = re.sub(r'buildSettings = \{[^}]*\};', patch_settings, txt)
+          open(pbx_path, "w", encoding="utf-8").write(txt)
+          PY
+
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/JubaoDesk.xcarchive" \
+            archive
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>ad-hoc</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PP_NAME}</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>compileBitcode</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/JubaoDesk.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+
+          mv "$RUNNER_TEMP/export/"*.ipa "$RUNNER_TEMP/JubaoDesk-${VERSION_NAME}-AdHoc.ipa"
+          ls -lh "$RUNNER_TEMP/JubaoDesk-${VERSION_NAME}-AdHoc.ipa"
+
+      - name: Build Unsigned Sideloadable IPA (No Apple Secrets Fallback)
+        if: steps.signing.outputs.signed != 'true'
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.jubaodesk.mobile' }}
+          VERSION_NAME: ${{ github.event.inputs.version_name || '1.8.0' }}
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            PRODUCT_BUNDLE_IDENTIFIER="${BUNDLE_ID}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH="$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "App.app not found at $APP_PATH"
+            find "$RUNNER_TEMP/dd" -maxdepth 5 -name "*.app"
+            exit 1
+          fi
+
+          rm -rf "$RUNNER_TEMP/ipa_stage"
+          mkdir -p "$RUNNER_TEMP/ipa_stage/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa_stage/Payload/App.app"
+          cd "$RUNNER_TEMP/ipa_stage"
+          zip -qry "$RUNNER_TEMP/JubaoDesk-${VERSION_NAME}-Unsigned.ipa" Payload
+          ls -lh "$RUNNER_TEMP/JubaoDesk-${VERSION_NAME}-Unsigned.ipa"
+
+      - name: Upload JubaoDesk iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JubaoDesk-iOS-IPA
+          path: ${{ runner.temp }}/JubaoDesk-*.ipa
+          retention-days: 30

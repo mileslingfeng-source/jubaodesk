@@ -15,7 +15,11 @@ whitelabel/
 *.msi
 *.dmg
 *.AppImage
+*.apk
+*.ipa
 *.map
+mobile/android/
+mobile/ios/
 SHA256SUMS.txt
 
 # Environment & Secrets (NEVER commit real credentials)

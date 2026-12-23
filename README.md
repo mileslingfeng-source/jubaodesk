@@ -8,7 +8,7 @@
 **专业级 · 全用户永久免费 · 开源远程桌面控制软件（TeamViewer / ToDesk 开源平替）**
 
 [![Official Website](https://img.shields.io/badge/Official_Website-desk.agentsai.top-2563EB?style=for-the-badge&logo=googlechrome&logoColor=white)](https://desk.agentsai.top)
-[![Download Windows](https://img.shields.io/badge/Download_Windows_x64-v1.7.3_Free-10B981?style=for-the-badge&logo=windows&logoColor=white)](https://desk.agentsai.top)
+[![Download Windows](https://img.shields.io/badge/Download_Windows_x64-v1.8.0_Free-10B981?style=for-the-badge&logo=windows&logoColor=white)](https://desk.agentsai.top)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9?style=for-the-badge)](LICENSE)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/mileslingfeng-source/jubaodesk/ci.yml?style=for-the-badge&label=CI)](https://github.com/mileslingfeng-source/jubaodesk/actions)
 

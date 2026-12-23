@@ -10,6 +10,8 @@ $Files = @(
     "app\package.json",
     "web\package.json",
     "backend\package.json",
+    "mobile\package.json",
+    "mobile\src\lib\api.ts",
     "installer\JubaoDesk.iss",
     "backend\server.mjs",
     "backend\analytics-db.mjs",

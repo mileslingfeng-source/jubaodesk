@@ -410,7 +410,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.7.3');
+  desktopTelemetry.init(app.getVersion() || '1.8.0');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -497,7 +497,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.7.3',
+    version: app.getVersion() || '1.8.0',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -511,7 +511,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.7.3';
+  const currentVersion = app.getVersion() || '1.8.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
