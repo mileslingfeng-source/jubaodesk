@@ -104,6 +104,7 @@ export default function App() {
     remoteId: string;
     alias: string;
     mode: ConnectMode;
+    sessionTicket: string;
   } | null>(null);
 
   // Prompt password modal (for recent items without saved quick password)
@@ -251,16 +252,23 @@ export default function App() {
       await triggerHaptic();
       try {
         const pwdHash = await hashDevicePassword(cleanId, pwd);
-        const verifyRes = await apiRequest<{ verified?: boolean; reason?: string }>(
-          '/api/v1/devices/verify-password',
-          {
-            method: 'POST',
-            body: { targetDeviceId: cleanId, passwordHash: pwdHash },
-          }
-        );
+        const verifyRes = await apiRequest<{
+          verified?: boolean | null;
+          sessionTicket?: string;
+          hostOnline?: boolean;
+          reason?: string;
+        }>('/api/v1/devices/verify-password', {
+          method: 'POST',
+          body: { remoteId: cleanId, passwordHash: pwdHash, mode: connectMode },
+        });
 
-        if (verifyRes.ok && verifyRes.data.verified === false) {
+        if (!verifyRes.ok || verifyRes.data.verified === false) {
           showToast(verifyRes.data.message || '访问密码不正确，请核对后重试');
+          setConnecting(false);
+          return;
+        }
+        if (!verifyRes.data.sessionTicket) {
+          showToast('目标主机尚未在线同步密码，请确认电脑端已启动 JubaoDesk');
           setConnecting(false);
           return;
         }
@@ -288,7 +296,12 @@ export default function App() {
           lastConnectedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         });
 
-        setActiveRemote({ remoteId: cleanId, alias: displayAlias, mode: connectMode });
+        setActiveRemote({
+          remoteId: cleanId,
+          alias: displayAlias,
+          mode: connectMode,
+          sessionTicket: verifyRes.data.sessionTicket,
+        });
       } finally {
         setConnecting(false);
       }
@@ -1166,6 +1179,8 @@ export default function App() {
           remoteId={activeRemote.remoteId}
           alias={activeRemote.alias}
           mode={activeRemote.mode}
+          sessionTicket={activeRemote.sessionTicket}
+          displayQuality={prefs.displayQuality}
           touchMode={prefs.touchMode}
           onDisconnect={() => {
             setActiveRemote(null);

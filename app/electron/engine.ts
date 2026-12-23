@@ -25,6 +25,10 @@ const INTERNAL_NODE = {
   backendApi: process.env.JUBAODESK_API || (typeof __JUBAODESK_API__ !== 'undefined' ? __JUBAODESK_API__ : 'https://desk.example.com'),
 };
 
+export function getBackendApiUrl(): string {
+  return INTERNAL_NODE.backendApi;
+}
+
 export interface LocalDevice {
   id: number | string;
   groupId?: number | null;
@@ -602,7 +606,7 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.8.0 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.8.1 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,

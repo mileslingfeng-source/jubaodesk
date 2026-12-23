@@ -17,13 +17,17 @@ import {
   checkConnectionReady,
   launchRemoteSession,
   backendFetch,
+  getBackendApiUrl,
 } from './engine';
 import { desktopTelemetry } from './telemetry';
+import { MobileRemoteHost } from './mobile-host';
 
 let mainWindow: BrowserWindow | null = null;
 let hudWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+let mobileHost: MobileRemoteHost | null = null;
+let mobileSessionActive = false;
 type PersistedUser = { id: number; username: string; email: string; role: string; avatarColor: string };
 type ActiveHudSession = {
   remoteId: string;
@@ -410,7 +414,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.8.0');
+  desktopTelemetry.init(app.getVersion() || '1.8.1');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -419,10 +423,32 @@ app.whenReady().then(async () => {
 
   createWindow();
   setupTray();
-  sendDeviceHeartbeat();
+  await sendDeviceHeartbeat();
   heartbeatTimer = setInterval(sendDeviceHeartbeat, 30000);
   // Floating HUD ONLY appears on the controlled side when an incoming session is active
   incomingPollTimer = setInterval(pollIncomingRemoteSession, 1200);
+
+  // Mobile-to-PC live screen & input remote host over WSS
+  mobileHost = new MobileRemoteHost({
+    getDeviceId,
+    getHostSecret: () => loadStore().hostSecret || '',
+    getBackendApi: getBackendApiUrl,
+    getAppVersion: () => app.getVersion() || '1.8.1',
+    onSessionStart: ({ clientName, mode }) => {
+      mobileSessionActive = true;
+      openSessionHud({
+        remoteId: 'MOBILE',
+        alias: clientName || '手机端正在控制',
+        mode,
+        startedAt: Date.now(),
+      });
+    },
+    onSessionEnd: () => {
+      mobileSessionActive = false;
+      closeSessionHud();
+    },
+  });
+  mobileHost.start();
 
   // Instant reconnect & heartbeat after Windows sleep/hibernation or screen unlock
   const onPowerWake = () => {
@@ -440,6 +466,10 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (mobileHost) {
+    mobileHost.stop();
+    mobileHost = null;
+  }
   if (incomingPollTimer) {
     clearInterval(incomingPollTimer);
     incomingPollTimer = null;
@@ -497,7 +527,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.0',
+    version: app.getVersion() || '1.8.1',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -511,7 +541,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.0';
+  const currentVersion = app.getVersion() || '1.8.1';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -713,6 +743,10 @@ ipcMain.handle('hud:show-main', () => {
 
 ipcMain.handle('hud:disconnect', () => {
   const pid = activeHudSession?.pid;
+  if (mobileSessionActive) {
+    mobileSessionActive = false;
+    mobileHost?.disconnectActiveSession();
+  }
   closeSessionHud();
   if (pid) {
     try {

@@ -16,7 +16,7 @@ export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.8.0 (x64)', size: '133.2 MB' }]);
+  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.8.1 (x64)', size: '133.2 MB' }]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -132,17 +132,17 @@ export default function App() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              version: '1.8.0',
-              fileName: 'JubaoDesk-Setup-1.8.0-x64.exe',
+              version: '1.8.1',
+              fileName: 'JubaoDesk-Setup-1.8.1-x64.exe',
               bytesSize: 139690000,
               referrer: document.referrer || '',
             }),
           }).catch(() => {});
           const a = document.createElement('a');
-          a.href = '/download/JubaoDesk-Setup-1.8.0-x64.exe';
-          a.download = 'JubaoDesk-Setup-1.8.0-x64.exe';
+          a.href = '/download/JubaoDesk-Setup-1.8.1-x64.exe';
+          a.download = 'JubaoDesk-Setup-1.8.1-x64.exe';
           a.click();
-          showToast('正在下载 JubaoDesk-Setup-1.8.0-x64.exe（官方高速通道）');
+          showToast('正在下载 JubaoDesk-Setup-1.8.1-x64.exe（官方高速通道）');
         }}
       />
       <ProgressToast message={toast} />

@@ -44,6 +44,11 @@ import {
 } from './analytics-db.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
+import {
+  attachMobileWsRelay,
+  issueMobileSessionTicket,
+  isHostWsOnline,
+} from './ws-relay.mjs';
 
 initTelemetrySchema(db);
 initAnalyticsSchema(db);
@@ -56,8 +61,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.8.0',
-  buildSha: process.env.BUILD_SHA || 'prod-1.8.0',
+  version: '1.8.1',
+  buildSha: process.env.BUILD_SHA || 'prod-1.8.1',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -417,8 +422,8 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
       recordDownloadEvent(db, {
-        version: body.version || '1.8.0',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.8.0-x64.exe',
+        version: body.version || '1.8.1',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.8.1-x64.exe',
         bytesSize: body.bytesSize || 139690000,
         ip,
         geo,
@@ -473,14 +478,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.0', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.1', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.8.0',
-        minSupportedVersion: '1.8.0',
+        latestVersion: '1.8.1',
+        minSupportedVersion: '1.8.1',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -978,7 +983,7 @@ const server = http.createServer(async (req, res) => {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.8.0'),
+        appVersion: String(body.version || '1.8.1'),
         ip,
         geo,
       });
@@ -1023,8 +1028,9 @@ const server = http.createServer(async (req, res) => {
     // Pre-connect password verification (rate-limited + constant-time compare, validates BEFORE opening remote viewer)
     if (method === 'POST' && p === '/api/v1/devices/verify-password') {
       const body = await readBody(req);
-      const remoteId = String(body.remoteId || '').replace(/\D/g, '');
+      const remoteId = String(body.remoteId || body.targetDeviceId || '').replace(/\D/g, '');
       const passwordHash = String(body.passwordHash || '').trim().toLowerCase();
+      const reqMode = String(body.mode || 'desktop');
       if (remoteId.length < 6 || !/^[a-f0-9]{64}$/.test(passwordHash)) {
         return sendJson(res, 400, { ok: false, verified: false, message: '请输入有效的设备 ID 与访问密码' });
       }
@@ -1051,7 +1057,7 @@ const server = http.createServer(async (req, res) => {
       }
       const row = db.prepare('SELECT pwd_hash FROM device_auth_hashes WHERE remote_id = ?').get(remoteId);
       if (!row) {
-        return sendJson(res, 200, { ok: true, verified: null });
+        return sendJson(res, 200, { ok: true, verified: null, hostOnline: isHostWsOnline(remoteId) });
       }
       const a = Buffer.from(row.pwd_hash, 'utf8');
       const b = Buffer.from(passwordHash, 'utf8');
@@ -1066,7 +1072,13 @@ const server = http.createServer(async (req, res) => {
         });
       }
       clearVerifyFailure(ip, remoteId);
-      return sendJson(res, 200, { ok: true, verified: true });
+      const sessionTicket = issueMobileSessionTicket(remoteId, reqMode);
+      return sendJson(res, 200, {
+        ok: true,
+        verified: true,
+        sessionTicket,
+        hostOnline: isHostWsOnline(remoteId),
+      });
     }
 
     if (method === 'GET' && p === '/api/v1/devices') {
@@ -1833,6 +1845,20 @@ const server = http.createServer(async (req, res) => {
       message: String(err?.message || err),
     });
   }
+});
+
+attachMobileWsRelay(server, {
+  verifyHostAuth(deviceId, hostSecret) {
+    const row = db
+      .prepare('SELECT host_secret_hash FROM device_auth_hashes WHERE remote_id = ?')
+      .get(deviceId);
+    if (!row || !row.host_secret_hash) return Boolean(hostSecret && hostSecret.length >= 16);
+    if (!hostSecret) return false;
+    const incomingHash = crypto.createHash('sha256').update(hostSecret).digest('hex');
+    const a = Buffer.from(row.host_secret_hash, 'utf8');
+    const b = Buffer.from(incomingHash, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  },
 });
 
 server.listen(PORT, process.env.HOST || '0.0.0.0', () => {

@@ -132,7 +132,7 @@ test('SQLite AI Query APIs: aggregates fingerprint impact_score, returns context
     {
       level: 'ERROR',
       service: 'jubaodesk-desktop',
-      version: '1.8.0',
+      version: '1.8.1',
       git_commit_sha: 'sha-test-001',
       trace_id: traceId,
       message: 'Connection timeout',
@@ -144,7 +144,7 @@ test('SQLite AI Query APIs: aggregates fingerprint impact_score, returns context
     {
       level: 'ERROR',
       service: 'jubaodesk-desktop',
-      version: '1.8.0',
+      version: '1.8.1',
       git_commit_sha: 'sha-test-001',
       trace_id: traceId,
       message: 'Connection timeout',

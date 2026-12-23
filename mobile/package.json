@@ -1,6 +1,6 @@
 {
   "name": "jubaodesk-mobile",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "private": true,
   "type": "module",
   "description": "JubaoDesk Mobile - Native Android & iOS Remote Control Companion (Capacitor 6)",
