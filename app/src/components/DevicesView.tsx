@@ -85,6 +85,8 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
       setGroups(res.groups);
       setPagination(res.pagination);
       if (res.groups.length > 0) setDevGroup((cur) => cur || res.groups[0].name);
+    } else if ((res as { message?: string }).message) {
+      onToast((res as { message?: string }).message!);
     }
   }, [page, pageSize, search, filter, groupFilter, onUnauthorized]);
 

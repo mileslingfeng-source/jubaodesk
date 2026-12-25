@@ -260,7 +260,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             <BrandLogo size={34} />
             <div>
               <div className="text-sm font-extrabold text-slate-900">JubaoDesk 总后台</div>
-              <div className="text-[11px] font-medium text-emerald-600">v1.8.2 · 全用户免费</div>
+              <div className="text-[11px] font-medium text-emerald-600">v1.8.3 · 全用户免费</div>
             </div>
           </div>
 

@@ -606,13 +606,48 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.8.2 (Windows)';
+const CLIENT_UA = 'JubaoDesk-Desktop/1.8.3 (Windows)';
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,
   opts: { method?: string; body?: Record<string, unknown>; token?: string } = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
-  // Use direct IP + TLS SNI when hostIp differs from domain so local ISP DNS cache never blocks auth/devices
+  // 1. Primary: Standard domain HTTPS (Cloudflare CDN + system proxy / TUN compatible)
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(`${INTERNAL_NODE.backendApi}${endpoint}`, {
+        method: opts.method || 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': CLIENT_UA,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
+        },
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+      });
+      const raw = await res.text();
+      let parsed: Record<string, unknown> = {};
+      try {
+        const j = raw ? JSON.parse(raw) : {};
+        parsed = j && typeof j === 'object' ? (j as Record<string, unknown>) : {};
+      } catch {
+        parsed = { message: friendlyHttpError(res.status) };
+      }
+      if (!res.ok) {
+        parsed.message = sanitizeClientMessage(parsed.message, res.status);
+      }
+      return { ok: res.ok, status: res.status, data: parsed as T };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    // Domain DNS/network failed — fall through to direct IP + TLS SNI fallback
+  }
+
+  // 2. Fallback: Direct IP + TLS SNI when local ISP DNS cache blocks domain lookup
   if (
     INTERNAL_NODE.hostIp &&
     INTERNAL_NODE.hostIp !== INTERNAL_NODE.domain &&
@@ -670,23 +705,5 @@ export async function backendFetch<T = Record<string, unknown>>(
     });
   }
 
-  try {
-    const res = await fetch(`${INTERNAL_NODE.backendApi}${endpoint}`, {
-      method: opts.method || 'GET',
-      headers: {
-        'User-Agent': CLIENT_UA,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
-      },
-      body: opts.body ? JSON.stringify(opts.body) : undefined,
-    });
-    const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      parsed.message = sanitizeClientMessage(parsed.message, res.status);
-    }
-    return { ok: res.ok, status: res.status, data: parsed as T };
-  } catch {
-    return { ok: false, status: 0, data: { message: '网络连接异常，请稍后重试' } as unknown as T };
-  }
+  return { ok: false, status: 0, data: { message: '网络连接异常，请稍后重试' } as unknown as T };
 }

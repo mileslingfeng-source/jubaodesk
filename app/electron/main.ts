@@ -446,7 +446,7 @@ function pollIncomingRemoteSession(): void {
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.8.2');
+  desktopTelemetry.init(app.getVersion() || '1.8.3');
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -465,7 +465,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.2',
+    getAppVersion: () => app.getVersion() || '1.8.3',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -559,7 +559,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.2',
+    version: app.getVersion() || '1.8.3',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -573,7 +573,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.2';
+  const currentVersion = app.getVersion() || '1.8.3';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -969,6 +969,13 @@ ipcMain.handle('sessions:me', async (_e, opts?: { page?: number; pageSize?: numb
 });
 
 // ============ DEVICES & GROUPS (SQLite Paginated) ============
+let lastCloudDevicesCache: {
+  userId: number;
+  devices: unknown[];
+  groups: { id: number; name: string }[];
+  pagination: { page: number; pageSize: number; total: number; totalPages: number };
+} | null = null;
+
 ipcMain.handle(
   'devices:list',
   async (_e, opts?: { page?: number; pageSize?: number; q?: string; filter?: string; group?: string }) => {
@@ -988,9 +995,11 @@ ipcMain.handle(
         devices?: unknown[];
         groups?: { id: number; name: string }[];
         pagination?: { page: number; pageSize: number; total: number; totalPages: number };
+        message?: string;
       }>(`/api/v1/devices?${qs.toString()}`, { token: store.authToken });
 
       if (res.status === 401 || res.status === 403) {
+        lastCloudDevicesCache = null;
         clearStaleAuth();
         return {
           ok: false,
@@ -1001,13 +1010,33 @@ ipcMain.handle(
         };
       }
       if (res.ok) {
-        return {
-          ok: true,
+        const result = {
           devices: res.data.devices || [],
           groups: res.data.groups || [],
           pagination: res.data.pagination || { page, pageSize, total: (res.data.devices || []).length, totalPages: 1 },
         };
+        if (store.authUser?.id) {
+          lastCloudDevicesCache = { userId: store.authUser.id, ...result };
+        }
+        return { ok: true, ...result };
       }
+      // Never wipe a logged-in user's device list to empty guest localDevices on transient network errors
+      if (lastCloudDevicesCache && store.authUser?.id === lastCloudDevicesCache.userId) {
+        return {
+          ok: true,
+          stale: true,
+          devices: lastCloudDevicesCache.devices,
+          groups: lastCloudDevicesCache.groups,
+          pagination: lastCloudDevicesCache.pagination,
+        };
+      }
+      return {
+        ok: false,
+        message: res.data?.message || '云端设备列表拉取失败，请检查网络后重试',
+        devices: [],
+        groups: store.localGroups.map((name, idx) => ({ id: idx + 1, name })),
+        pagination: { page: 1, pageSize, total: 0, totalPages: 1 },
+      };
     }
 
     // Guest local fallback with same pagination contract

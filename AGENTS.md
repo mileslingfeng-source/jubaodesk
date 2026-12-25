@@ -7,6 +7,7 @@
    - All non-JSON or 4xx/5xx HTTP failures in `app/electron/engine.ts`, `mobile/src/lib/api.ts`, and `web/src/` must map through a user-friendly message sanitizer before reaching UI state.
 2. **WAF / Anti-Bot Compatibility & Domestic CN IP Policy**:
    - Every outbound HTTP/HTTPS/WSS request from Electron (`backendFetch`, `telemetry.ts`, `mobile-host.ts`) MUST explicitly send a non-empty `User-Agent` header (`JubaoDesk-Desktop/<version>`). Empty User-Agent requests are hard-blocked (`403`) at the Nginx edge.
+   - `backendFetch` MUST use domain HTTPS (`https://desk.agentsai.top`) first and only fall back to direct-IP TLS SNI on DNS/network failure — bare-IP TLS gets `ECONNRESET` on proxy/TUN/ISP paths. `devices:list` MUST NEVER silently fall through to empty guest `localDevices` when `authToken` is present and the cloud call fails.
    - **Never block China mainland (`CN`) IPs** on Cloudflare or Nginx (`block_cn_ip` must remain `false`).
    - Whenever Nginx or WAF rules are modified, immediately verify real desktop client auth (`POST /api/v1/auth/login` with desktop UA) before declaring completion.
 3. **Version Discipline & Packaging Sync**:
