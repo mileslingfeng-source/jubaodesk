@@ -93,8 +93,24 @@ function openSessionHud(session: ActiveHudSession): void {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      devTools: Boolean(process.env.VITE_DEV_SERVER_URL),
     },
   });
+
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      const key = (input.key || '').toLowerCase();
+      if (
+        key === 'f12' ||
+        ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c'))
+      ) {
+        event.preventDefault();
+      }
+    });
+    mainWindow.webContents.on('devtools-opened', () => {
+      mainWindow?.webContents.closeDevTools();
+    });
+  }
   hudWindow.setAlwaysOnTop(true, 'screen-saver');
   hudWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   hudWindow.once('ready-to-show', () => {
@@ -282,8 +298,24 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
+      devTools: Boolean(process.env.VITE_DEV_SERVER_URL),
     },
   });
+
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      const key = (input.key || '').toLowerCase();
+      if (
+        key === 'f12' ||
+        ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c'))
+      ) {
+        event.preventDefault();
+      }
+    });
+    mainWindow.webContents.on('devtools-opened', () => {
+      mainWindow?.webContents.closeDevTools();
+    });
+  }
 
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   mainWindow.on('close', (e) => {

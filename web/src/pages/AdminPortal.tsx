@@ -23,14 +23,16 @@ import {
   TrendingUp,
   Wifi,
   ShieldCheck,
+  Bot,
 } from 'lucide-react';
 import { AdminLogin } from '../components/AdminLogin';
 import { BrandLogo } from '../components/BrandLogo';
 import { AdminPagination, type AdminPaginationMeta } from '../components/AdminPagination';
 import { GrowthAnalyticsPanel, TrafficMonitorPanel, SecurityCenterPanel } from '../components/AdminAnalyticsPanels';
+import { AiGuardianPanel } from '../components/AiGuardianPanel';
 import { TiltSpotlightCard, RollingCounter } from '../components/MotionKit';
 
-type AdminTab = 'overview' | 'growth' | 'traffic' | 'security' | 'users' | 'devices' | 'logs' | 'ai_issues' | 'database';
+type AdminTab = 'overview' | 'ai_guardian' | 'growth' | 'traffic' | 'security' | 'users' | 'devices' | 'logs' | 'ai_issues' | 'database';
 
 interface AiIssueRow {
   fingerprint: string;
@@ -236,6 +238,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
 
   const navs: { key: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { key: 'overview', label: '全局数据大盘', icon: LayoutDashboard },
+    { key: 'ai_guardian', label: 'AI 守护中心', icon: Bot },
     { key: 'growth', label: '访问 / 下载 / 装机', icon: TrendingUp },
     { key: 'traffic', label: '服务器与用户流量', icon: Wifi },
     { key: 'security', label: '安全防护中心', icon: ShieldCheck },
@@ -328,6 +331,9 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             刷新实时数据
           </button>
         </div>
+
+        {/* AI GUARDIAN COMMAND CENTER */}
+        {tab === 'ai_guardian' && <AiGuardianPanel token={token} />}
 
         {/* OVERVIEW */}
         {tab === 'overview' && overview && (

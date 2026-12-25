@@ -32,6 +32,14 @@ export function isHostWsOnline(remoteId) {
   return Boolean(conn && !conn.closed);
 }
 
+export function getWsRelayStats() {
+  let activePairs = 0;
+  for (const conn of hosts.values()) {
+    if (!conn.closed && conn.peer && !conn.peer.closed) activePairs += 1;
+  }
+  return { hostsOnline: hosts.size, activePairs };
+}
+
 function encodeWsFrame(opcode, payloadBuf) {
   const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
   const len = payload.length;
@@ -229,6 +237,9 @@ class WsConn {
   }
 }
 
+const ipWsCounts = new Map();
+const MAX_WS_PER_IP = 30;
+
 export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange } = {}) {
   // Periodic keepalive ping
   const timer = setInterval(() => {
@@ -270,6 +281,27 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
         socket.destroy();
         return;
       }
+
+      const wsIp = String(
+        req.headers['cf-connecting-ip'] ||
+          req.headers['x-real-ip'] ||
+          socket.remoteAddress ||
+          '127.0.0.1'
+      )
+        .split(',')[0]
+        .trim();
+      const curWsCount = ipWsCounts.get(wsIp) || 0;
+      if (curWsCount >= MAX_WS_PER_IP) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      ipWsCounts.set(wsIp, curWsCount + 1);
+      socket.once('close', () => {
+        const left = (ipWsCounts.get(wsIp) || 1) - 1;
+        if (left <= 0) ipWsCounts.delete(wsIp);
+        else ipWsCounts.set(wsIp, left);
+      });
 
       if (role === 'host') {
         const hostSecret = String(url.searchParams.get('hostSecret') || '');

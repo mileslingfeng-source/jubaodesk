@@ -48,10 +48,19 @@ import {
   attachMobileWsRelay,
   issueMobileSessionTicket,
   isHostWsOnline,
+  getWsRelayStats,
 } from './ws-relay.mjs';
+import { AiGuardianAgent } from './ai-guardian.mjs';
 
 initTelemetrySchema(db);
 initAnalyticsSchema(db);
+
+const guardian = new AiGuardianAgent({
+  db,
+  dbPath: DB_PATH,
+  getWsStats: getWsRelayStats,
+});
+guardian.start();
 
 // Collect server host NIC traffic every 60s
 collectServerTrafficSample(db);
@@ -107,6 +116,18 @@ const loginFailMap = new Map(); // key -> { count, resetAt }
 const verifyFailMap = new Map(); // key -> { count, resetAt }
 const VERIFY_MAX_FAILS = 8;
 const VERIFY_WINDOW_MS = 10 * 60 * 1000;
+
+// Bounded cache eviction every 5 minutes to prevent OOM under IP/account flood
+setInterval(() => {
+  const now = Date.now();
+  if (geoCache.size > 4000) geoCache.clear();
+  for (const [k, v] of loginFailMap) {
+    if (v.resetAt <= now) loginFailMap.delete(k);
+  }
+  for (const [k, v] of verifyFailMap) {
+    if (v.resetAt <= now) verifyFailMap.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
 
 function checkVerifyRateLimit(ip, remoteId) {
   const key = `${ip}:${String(remoteId || '')}`;
@@ -401,6 +422,16 @@ const server = http.createServer(async (req, res) => {
   });
 
   try {
+    // ============ AI GUARDIAN EDGE PROTECTION (Real-Time Ban, Honeypot, Flood Guard) ============
+    const reqIp = getClientIp(req);
+    const guardRes = guardian.inspectRequest(req, reqIp, p);
+    if (guardRes.blocked) {
+      return sendJson(res, guardRes.status || 403, {
+        code: guardRes.code || 'SECURITY_BLOCKED',
+        message: guardRes.message || '请求被安全策略拦截',
+      });
+    }
+
     // ============ PUBLIC ANALYTICS (PV/UV, DOWNLOADS) ============
     if (method === 'POST' && p === '/api/v1/analytics/visit') {
       const body = await readBody(req);
@@ -544,13 +575,22 @@ const server = http.createServer(async (req, res) => {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return sendJson(res, 400, { code: 'INVALID_EMAIL', message: '请输入有效的电子邮箱地址' });
       }
+      const ip = getClientIp(req);
+      if (guardian.isDisposableEmail(email)) {
+        guardian.reportThreat(ip, 25, 'DISPOSABLE_EMAIL_BLOCKED', `拦截一次性垃圾邮箱注册: ${email.split('@')[1]}`, p, req.headers['user-agent'] || '');
+        return sendJson(res, 400, { code: 'DISPOSABLE_EMAIL', message: '请使用常用真实电子邮箱（不支持临时/一次性邮箱）' });
+      }
       const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
       if (existing) {
         return sendJson(res, 409, { code: 'EMAIL_EXISTS', message: '该邮箱已被注册，请直接登录或找回密码' });
       }
-      const ip = getClientIp(req);
+      const globalOtpRl = guardian.checkGlobalOtpQuota();
+      if (globalOtpRl.limited) {
+        return sendJson(res, 429, { code: 'GLOBAL_OTP_BUSY', message: globalOtpRl.message, retryAfter: 60 });
+      }
       const rl = checkOtpRateLimit(email, 'register', ip);
       if (rl.limited) {
+        guardian.reportThreat(ip, 25, 'OTP_RATE_LIMIT', `注册验证码频控触发: ${email}`, p, req.headers['user-agent'] || '');
         return sendJson(res, 429, { code: 'RATE_LIMITED', message: rl.message, retryAfter: rl.waitSec });
       }
 
@@ -561,9 +601,13 @@ const server = http.createServer(async (req, res) => {
       try {
         await sendVerificationEmailViaAnyMail(email, code, 'register');
       } catch (mailErr) {
+        telemetry.captureException(mailErr instanceof Error ? mailErr : new Error(String(mailErr)), {
+          hook: 'send-register-code',
+          client_ip: ip,
+        });
         return sendJson(res, 502, {
           code: 'MAIL_SEND_FAILED',
-          message: `验证码邮件发送失败：${String(mailErr?.message || mailErr)}`,
+          message: '验证码邮件发送暂时异常，请稍后重试',
         });
       }
 
@@ -597,6 +641,15 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { code: 'EMAIL_CODE_REQUIRED', message: '请输入 6 位邮箱验证码' });
       }
 
+      const ip = getClientIp(req);
+      if (guardian.isDisposableEmail(email)) {
+        return sendJson(res, 400, { code: 'DISPOSABLE_EMAIL', message: '请使用常用真实电子邮箱（不支持临时/一次性邮箱）' });
+      }
+      const dailyRegRl = guardian.checkDailyRegistrationQuota(ip);
+      if (dailyRegRl.limited) {
+        return sendJson(res, 429, { code: 'REG_DAILY_LIMIT', message: dailyRegRl.message });
+      }
+
       const dup = db.prepare('SELECT id FROM users WHERE username = ? OR email = ?').get(username, email);
       if (dup) {
         return sendJson(res, 409, { code: 'USER_EXISTS', message: '该用户名或邮箱已被注册' });
@@ -610,28 +663,35 @@ const server = http.createServer(async (req, res) => {
       const { hash, salt } = hashPassword(password);
       const now = new Date().toISOString();
       const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-      const ip = getClientIp(req);
-      const geo = await lookupGeoIp(ip);
+      const geo = getGeoFast(ip, req);
       const location = [geo.region, geo.city].filter(Boolean).join(' · ') || geo.country;
 
-      const ins = db
-        .prepare(
-          `INSERT INTO users (username, email, password_hash, salt, role, status, avatar_color, created_at, last_login_at, last_login_ip, last_login_country, last_login_location, last_device_name)
-           VALUES (?, ?, ?, ?, 'user', 'active', ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          username,
-          email,
-          hash,
-          salt,
-          color,
-          now,
-          now,
-          ip,
-          geo.country,
-          location,
-          String(body.deviceName || 'Windows PC')
-        );
+      let ins;
+      try {
+        ins = db
+          .prepare(
+            `INSERT INTO users (username, email, password_hash, salt, role, status, avatar_color, created_at, last_login_at, last_login_ip, last_login_country, last_login_location, last_device_name)
+             VALUES (?, ?, ?, ?, 'user', 'active', ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            username,
+            email,
+            hash,
+            salt,
+            color,
+            now,
+            now,
+            ip,
+            geo.country,
+            location,
+            String(body.deviceName || 'Windows PC')
+          );
+      } catch (dbErr) {
+        if (/UNIQUE constraint/i.test(String(dbErr?.message || ''))) {
+          return sendJson(res, 409, { code: 'USER_EXISTS', message: '该用户名或邮箱已被注册' });
+        }
+        throw dbErr;
+      }
 
       const uid = Number(ins.lastInsertRowid);
       db.prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)').run(uid, '我的电脑', now);
@@ -675,23 +735,14 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const loginRl = checkLoginRateLimit(ip, account);
       if (loginRl.limited) {
-        recordSecurityEvent(db, {
-          eventType: 'BRUTE_FORCE_LOCKOUT',
-          severity: 'high',
-          ip,
-          country: String(req.headers['cf-ipcountry'] || '未知'),
-          path: p,
-          userAgent: req.headers['user-agent'] || '',
-          action: 'rate_limited',
-          detail: `Account login lockout triggered for ${account || 'unknown'}`,
-        });
+        guardian.reportThreat(ip, 45, 'BRUTE_FORCE_LOCKOUT', `账号登录爆破触发锁定: ${account || 'unknown'}`, p, req.headers['user-agent'] || '');
         return sendJson(res, 429, {
           code: 'LOGIN_RATE_LIMITED',
           message: `登录失败次数过多，请 ${Math.ceil(loginRl.retryAfter / 60)} 分钟后再试`,
           retryAfter: loginRl.retryAfter,
         });
       }
-      const geo = await lookupGeoIp(ip);
+      const geo = getGeoFast(ip, req);
       const location = [geo.region, geo.city].filter(Boolean).join(' · ') || geo.country;
       const now = new Date().toISOString();
 
@@ -701,6 +752,7 @@ const server = http.createServer(async (req, res) => {
 
       if (!user || !verifyPassword(password, user.password_hash, user.salt)) {
         recordLoginFailure(ip, account);
+        guardian.reportThreat(ip, 10, 'LOGIN_FAILED', `登录密码错误: ${account || 'unknown'}`, p, req.headers['user-agent'] || '');
         db.prepare(
           `INSERT INTO login_logs (user_id, username, email, ip, country, region, city, isp, device_id, device_name, os_info, user_agent, status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'failed', ?)`
@@ -766,14 +818,26 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/v1/auth/forgot-password') {
       const body = await readBody(req);
       const email = String(body.email || '').trim().toLowerCase();
-      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-      if (!user) {
-        return sendJson(res, 404, { code: 'EMAIL_NOT_FOUND', message: '未找到该邮箱对应的账号' });
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return sendJson(res, 400, { code: 'INVALID_EMAIL', message: '请输入有效的电子邮箱地址' });
       }
       const ip = getClientIp(req);
+      const globalOtpRl = guardian.checkGlobalOtpQuota();
+      if (globalOtpRl.limited) {
+        return sendJson(res, 429, { code: 'GLOBAL_OTP_BUSY', message: globalOtpRl.message, retryAfter: 60 });
+      }
       const rl = checkOtpRateLimit(email, 'reset', ip);
       if (rl.limited) {
+        guardian.reportThreat(ip, 20, 'RESET_OTP_FLOOD', `找回密码频控触发: ${email}`, p, req.headers['user-agent'] || '');
         return sendJson(res, 429, { code: 'RATE_LIMITED', message: rl.message, retryAfter: rl.waitSec });
+      }
+      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+      if (!user) {
+        // Return identical 200 response to prevent account/email enumeration
+        return sendJson(res, 200, {
+          ok: true,
+          message: '若该邮箱已注册，6 位重置验证码将发送至您的收件箱（10 分钟内有效）',
+        });
       }
 
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
@@ -783,9 +847,13 @@ const server = http.createServer(async (req, res) => {
       try {
         await sendVerificationEmailViaAnyMail(email, code, 'reset');
       } catch (mailErr) {
+        telemetry.captureException(mailErr instanceof Error ? mailErr : new Error(String(mailErr)), {
+          hook: 'forgot-password',
+          client_ip: ip,
+        });
         return sendJson(res, 502, {
           code: 'MAIL_SEND_FAILED',
-          message: `重置邮件发送失败：${String(mailErr?.message || mailErr)}`,
+          message: '重置邮件发送暂时异常，请稍后重试',
         });
       }
 
@@ -797,7 +865,7 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         ok: true,
-        message: '6 位重置验证码已发送至您的邮箱（10 分钟内有效）',
+        message: '若该邮箱已注册，6 位重置验证码将发送至您的收件箱（10 分钟内有效）',
       });
     }
 
@@ -1787,6 +1855,82 @@ const server = http.createServer(async (req, res) => {
           )
           .all();
         return sendJson(res, 200, { sessions: rows });
+      }
+
+      // ============ AI GUARDIAN AGENT ADMIN APIs ============
+      if (method === 'GET' && p === '/api/v1/admin/guardian/status') {
+        return sendJson(res, 200, guardian.getStatusSnapshot());
+      }
+
+      if (method === 'POST' && p === '/api/v1/admin/guardian/scan') {
+        const report = guardian.runPatrol('manual');
+        return sendJson(res, 200, { ok: true, report, snapshot: guardian.getStatusSnapshot() });
+      }
+
+      if (method === 'POST' && p === '/api/v1/admin/guardian/heal') {
+        const heal = guardian.runSelfHeal('operator');
+        const report = guardian.runPatrol('manual');
+        return sendJson(res, 200, { ok: true, heal, report });
+      }
+
+      if (method === 'PUT' && p === '/api/v1/admin/guardian/config') {
+        const body = await readBody(req);
+        const config = guardian.updateConfig(body || {});
+        const report = guardian.runPatrol('config_change');
+        return sendJson(res, 200, { ok: true, config, report });
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/guardian/bans') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 15)));
+        const nowIso = new Date().toISOString();
+        const total = db.prepare('SELECT COUNT(*) as c FROM guardian_ip_bans WHERE expires_at > ?').get(nowIso).c;
+        const bans = db
+          .prepare('SELECT * FROM guardian_ip_bans WHERE expires_at > ? ORDER BY banned_at DESC LIMIT ? OFFSET ?')
+          .all(nowIso, pageSize, (page - 1) * pageSize);
+        return sendJson(res, 200, {
+          ok: true,
+          bans,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
+      }
+
+      if (method === 'POST' && p === '/api/v1/admin/guardian/bans') {
+        const body = await readBody(req);
+        const targetIp = String(body.ip || '').trim();
+        if (!/^[\d.:a-fA-F]{3,45}$/.test(targetIp)) {
+          return sendJson(res, 400, { code: 'INVALID_IP', message: '请输入有效的 IPv4 或 IPv6 地址' });
+        }
+        const resBan = guardian.banIp(targetIp, {
+          reason: String(body.reason || '管理员手动封禁').trim(),
+          source: 'manual',
+          severity: 'high',
+          durationMin: Number(body.durationMin || 120),
+        });
+        if (!resBan.ok) {
+          return sendJson(res, 400, { code: 'WHITELISTED_IP', message: '该 IP 在白名单中，无法封禁' });
+        }
+        return sendJson(res, 200, { ok: true, ban: resBan });
+      }
+
+      if (method === 'DELETE' && p.startsWith('/api/v1/admin/guardian/bans/')) {
+        const targetIp = decodeURIComponent(p.slice('/api/v1/admin/guardian/bans/'.length)).trim();
+        const resUnban = guardian.unbanIp(targetIp);
+        return sendJson(res, 200, resUnban);
+      }
+
+      if (method === 'GET' && p === '/api/v1/admin/guardian/actions') {
+        const page = Math.max(1, Number(url.searchParams.get('page') || 1));
+        const pageSize = Math.min(100, Math.max(1, Number(url.searchParams.get('pageSize') || 20)));
+        const total = db.prepare('SELECT COUNT(*) as c FROM guardian_actions').get().c;
+        const actions = db
+          .prepare('SELECT * FROM guardian_actions ORDER BY id DESC LIMIT ? OFFSET ?')
+          .all(pageSize, (page - 1) * pageSize);
+        return sendJson(res, 200, {
+          ok: true,
+          actions,
+          pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
+        });
       }
 
       if (method === 'GET' && p === '/api/v1/admin/db/tables') {

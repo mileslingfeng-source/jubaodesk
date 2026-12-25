@@ -9,8 +9,13 @@ export default defineConfig({
   define: {
     __BUILD_SHA__: JSON.stringify(BUILD_SHA),
   },
+  esbuild: {
+    drop: ['console', 'debugger'],
+    legalComments: 'none',
+  },
   build: {
-    sourcemap: 'hidden',
+    sourcemap: false,
+    minify: 'esbuild',
   },
   server: {
     port: 5173,

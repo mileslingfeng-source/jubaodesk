@@ -10,9 +10,14 @@ export default defineConfig({
   define: {
     __BUILD_SHA__: JSON.stringify(BUILD_SHA),
   },
+  esbuild: {
+    drop: ['console', 'debugger'],
+    legalComments: 'none',
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: 'hidden',
+    sourcemap: false,
+    minify: 'esbuild',
   },
 });
