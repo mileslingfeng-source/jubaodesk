@@ -1873,6 +1873,19 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, heal, report });
       }
 
+      if (method === 'POST' && p === '/api/v1/admin/guardian/ai-analyze') {
+        const result = await guardian.runAiDeepAnalysis('manual');
+        if (!result.ok) return sendJson(res, 502, { code: 'LLM_UNAVAILABLE', message: result.error });
+        return sendJson(res, 200, { ok: true, llmReport: result.report, snapshot: guardian.getStatusSnapshot() });
+      }
+
+      if (method === 'POST' && p === '/api/v1/admin/guardian/chat') {
+        const body = await readBody(req);
+        const result = await guardian.chatWithGuardian(body?.message, body?.history);
+        if (!result.ok) return sendJson(res, 502, { code: 'LLM_UNAVAILABLE', message: result.error });
+        return sendJson(res, 200, result);
+      }
+
       if (method === 'PUT' && p === '/api/v1/admin/guardian/config') {
         const body = await readBody(req);
         const config = guardian.updateConfig(body || {});

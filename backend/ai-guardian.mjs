@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import { recordSecurityEvent } from './analytics-db.mjs';
+import { invokeGuardianLlm, getLlmProviderStatus } from './ai-llm.mjs';
 
 const DISPOSABLE_EMAIL_DOMAINS = new Set([
   '10minutemail.com',
@@ -97,9 +98,23 @@ export function initGuardianSchema(db) {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS guardian_llm_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      trigger_source TEXT NOT NULL DEFAULT 'manual',
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      threat_assessment TEXT NOT NULL DEFAULT 'low',
+      summary TEXT NOT NULL,
+      recommendations_json TEXT NOT NULL DEFAULT '[]',
+      raw_text TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_guardian_bans_exp ON guardian_ip_bans(expires_at);
     CREATE INDEX IF NOT EXISTS idx_guardian_actions_id ON guardian_actions(id DESC);
     CREATE INDEX IF NOT EXISTS idx_guardian_audits_id ON guardian_audits(id DESC);
+    CREATE INDEX IF NOT EXISTS idx_guardian_llm_id ON guardian_llm_reports(id DESC);
   `);
 
   const now = new Date().toISOString();
@@ -743,12 +758,200 @@ export class AiGuardianAgent {
     return this.latestReport;
   }
 
+  buildSanitizedContextForLlm() {
+    if (!this.latestReport) this.runPatrol('on_demand');
+    const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const topEvents = this.db
+      .prepare(
+        `SELECT event_type, severity, COUNT(*) as cnt
+         FROM security_events
+         WHERE created_at >= ?
+         GROUP BY event_type, severity
+         ORDER BY cnt DESC LIMIT 10`
+      )
+      .all(dayAgo);
+    const topAttackIps = this.db
+      .prepare(
+        `SELECT ip, COUNT(*) as cnt
+         FROM security_events
+         WHERE created_at >= ?
+         GROUP BY ip
+         ORDER BY cnt DESC LIMIT 8`
+      )
+      .all(dayAgo);
+    const activeBans = this.db
+      .prepare('SELECT ip, reason, hit_count, expires_at FROM guardian_ip_bans WHERE expires_at > ? ORDER BY hit_count DESC LIMIT 10')
+      .all(new Date().toISOString());
+    let topIssues = [];
+    try {
+      topIssues = this.db
+        .prepare("SELECT service, error_type, message, occurrences, impact_score FROM telemetry_issues WHERE status = 'open' ORDER BY impact_score DESC LIMIT 5")
+        .all();
+    } catch {
+      topIssues = [];
+    }
+    const totalUsers = this.db.prepare('SELECT COUNT(*) as c FROM users').get().c;
+    const totalDevices = this.db.prepare('SELECT COUNT(*) as c FROM devices').get().c;
+
+    return {
+      app: 'JubaoDesk Remote Desktop Platform',
+      timestamp: new Date().toISOString(),
+      healthScore: this.latestReport.healthScore,
+      threatLevel: this.latestReport.threatLevel,
+      metrics: this.latestReport.metrics,
+      stats1h: this.latestReport.stats1h,
+      totals: { totalUsers, totalDevices },
+      config: this.getConfig(),
+      topSecurityEvents24h: topEvents,
+      topAttackIps24h: topAttackIps,
+      activeBans,
+      openTelemetryIssues: topIssues,
+    };
+  }
+
+  async runAiDeepAnalysis(triggerSource = 'manual') {
+    const ctx = this.buildSanitizedContextForLlm();
+    const messages = [
+      {
+        role: 'system',
+        content:
+          '你是 JubaoDesk 的首席 AI 安全架构师与 SRE 运维守护智能体。基于给定的脱敏实时生产态势 JSON，输出简洁、专业、可落地的中文安全与运维研判。必须严格返回 JSON 对象（不要包含 Markdown 代码块标记），字段如下：{"threatAssessment":"low|medium|high","summary":"2-3句话总体研判","recommendations":[{"priority":"P0|P1|P2","category":"安全防线|注册风控|系统运维|代码健康","title":"简短标题","action":"具体可执行建议"}],"suggestHighDefense":false}',
+      },
+      {
+        role: 'user',
+        content: JSON.stringify(ctx),
+      },
+    ];
+
+    const res = await invokeGuardianLlm(messages, { temperature: 0.2, maxTokens: 900 });
+    if (!res.ok) {
+      return { ok: false, error: res.error || '大模型研判调用失败' };
+    }
+
+    let parsed = null;
+    try {
+      const cleaned = res.content.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+      parsed = JSON.parse(cleaned);
+    } catch {
+      parsed = {
+        threatAssessment: ctx.threatLevel || 'low',
+        summary: res.content.slice(0, 320),
+        recommendations: [],
+        suggestHighDefense: false,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const threatAssessment = ['low', 'medium', 'high'].includes(parsed.threatAssessment)
+      ? parsed.threatAssessment
+      : ctx.threatLevel || 'low';
+    const summary = String(parsed.summary || '').trim() || 'AI 深度研判已完成';
+    const recs = Array.isArray(parsed.recommendations) ? parsed.recommendations.slice(0, 8) : [];
+
+    this.db
+      .prepare(
+        `INSERT INTO guardian_llm_reports (provider, model, trigger_source, latency_ms, threat_assessment, summary, recommendations_json, raw_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(res.provider, res.model, triggerSource, res.latencyMs, threatAssessment, summary, JSON.stringify(recs), res.content, nowIso);
+    this.db
+      .prepare('DELETE FROM guardian_llm_reports WHERE id NOT IN (SELECT id FROM guardian_llm_reports ORDER BY id DESC LIMIT 50)')
+      .run();
+
+    this.logAction(
+      'AI_LLM_ANALYSIS',
+      `${res.provider}/${res.model}`,
+      threatAssessment === 'high' ? 'high' : 'info',
+      `AI 智能体完成深度安全研判（${res.provider} · ${res.latencyMs}ms）`,
+      summary,
+      triggerSource === 'manual' ? 'operator' : 'ai_guardian'
+    );
+
+    return {
+      ok: true,
+      report: {
+        provider: res.provider,
+        model: res.model,
+        latencyMs: res.latencyMs,
+        threatAssessment,
+        summary,
+        recommendations: recs,
+        suggestHighDefense: Boolean(parsed.suggestHighDefense),
+        createdAt: nowIso,
+      },
+    };
+  }
+
+  async chatWithGuardian(question, history = []) {
+    const cleanQ = String(question || '').trim().slice(0, 1200);
+    if (!cleanQ) return { ok: false, error: '请输入您想咨询的运维或安全问题' };
+    const ctx = this.buildSanitizedContextForLlm();
+    const safeHistory = Array.isArray(history)
+      ? history
+          .slice(-6)
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+          .map((m) => ({ role: m.role, content: m.content.slice(0, 800) }))
+      : [];
+
+    const messages = [
+      {
+        role: 'system',
+        content:
+          '你是常驻在 JubaoDesk 总后台的「AI 安全与运维守护智能体」。你的职责是协助管理员分析实时系统健康、攻击拦截、暴力注册风控、数据库性能与加固建议。回答必须基于下方真实实时快照，简洁、结构化、直奔重点，禁止编造不存在的数据。\n\n当前实时系统快照：\n' +
+          JSON.stringify(ctx),
+      },
+      ...safeHistory,
+      { role: 'user', content: cleanQ },
+    ];
+
+    const res = await invokeGuardianLlm(messages, { temperature: 0.3, maxTokens: 1000 });
+    if (!res.ok) {
+      return { ok: false, error: res.error || 'AI 助手暂时不可用，请稍后重试' };
+    }
+    this.logAction(
+      'AI_GUARDIAN_CHAT',
+      `${res.provider}/${res.model}`,
+      'info',
+      `管理员向 AI 守护咨询：${cleanQ.slice(0, 48)}`,
+      `模型 ${res.model} 耗时 ${res.latencyMs}ms`,
+      'operator'
+    );
+    return {
+      ok: true,
+      reply: res.content,
+      provider: res.provider,
+      model: res.model,
+      latencyMs: res.latencyMs,
+    };
+  }
+
   getStatusSnapshot() {
     if (!this.latestReport) this.runPatrol('on_demand');
     const cfg = this.getConfig();
     const recentAudits = this.db
       .prepare('SELECT id, health_score, threat_level, cpu_load, mem_used_pct, active_bans, summary, created_at FROM guardian_audits ORDER BY id DESC LIMIT 12')
       .all();
+    let latestLlmReport = null;
+    try {
+      const row = this.db
+        .prepare('SELECT id, provider, model, trigger_source, latency_ms, threat_assessment, summary, recommendations_json, created_at FROM guardian_llm_reports ORDER BY id DESC LIMIT 1')
+        .get();
+      if (row) {
+        latestLlmReport = {
+          id: row.id,
+          provider: row.provider,
+          model: row.model,
+          triggerSource: row.trigger_source,
+          latencyMs: row.latency_ms,
+          threatAssessment: row.threat_assessment,
+          summary: row.summary,
+          recommendations: JSON.parse(row.recommendations_json || '[]'),
+          createdAt: row.created_at,
+        };
+      }
+    } catch {
+      latestLlmReport = null;
+    }
     return {
       ok: true,
       agent: {
@@ -758,9 +961,11 @@ export class AiGuardianAgent {
         lastPatrolAt: this.lastPatrolAt,
         patrolCount: this.patrolCount,
         patrolIntervalSec: 30,
+        llm: getLlmProviderStatus(),
       },
       config: cfg,
       report: this.latestReport,
+      latestLlmReport,
       recentAudits,
     };
   }
