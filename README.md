@@ -52,8 +52,12 @@
   - 强制 PII 零信任脱敏（`password / token / authorization / cookie / email / phone / id_card` 统一替换为 `[REDACTED]`）。
   - 只读 AI 诊断接口：`/internal/ai/issues/top`、`/internal/ai/issues/{fingerprint}/context`、`/internal/ai/traces/{trace_id}`。
   - 企业级数据中台：每日访问量 (PV/UV)、安装包下载量、客户端装机量、远程使用次数、宿主机网卡实时流量监控与安全拦截审计。
+- **Mobile Clients (`mobile/`)**: Android (`.apk`) & iOS (`.ipa`) via React 19 + Capacitor 6
+  - 支持云端设备同步、实时 WSS 远程桌面画面渲染（FPS / 延迟监控）、触控板/直点双模式、长按右键、双指滚轮、常用 PC 组合键与离线设备自动禁连。
+- **24/7 AI Security & Ops Guardian (`backend/ai-guardian.mjs` & `ai-llm.mjs`)**
+  - 常驻 AI 守护智能体（支持 DeepSeek 主引擎 + 通义千问热备自动故障转移）：30s 自动运维巡检、0–100 安全健康评分、扫描探针/暴力注册/爆破自动封禁、一次性垃圾邮箱拦截、SQLite WAL 自动压缩自愈与总后台 AI 运维对话控制台。
 - **Official Website & Hidden Operator Console (`web/`)**: React 19 + Vite 6
-  - 宽屏白蓝现代官网，与运营总后台完全解耦（公开页面零后台入口链接）。
+  - 宽屏白蓝现代官网，与运营总后台完全解耦（公开页面零后台入口链接；生产彻底关闭 SourceMap 与调试符号）。
 
 ---
 
@@ -90,8 +94,14 @@ npm run build
 ### 4. Run Automated Unit Tests
 
 ```bash
-node --experimental-sqlite --test backend/telemetry.test.mjs
+node --experimental-sqlite --test backend/telemetry.test.mjs backend/guardian.test.mjs
 ```
+
+### 5. Documentation & Handoff
+
+- **Version History**: [CHANGELOG.md](CHANGELOG.md)
+- **Engineering Guardrails**: [AGENTS.md](AGENTS.md)
+- **Full Architecture & Lessons Learned**: [docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md)
 
 ---
 
