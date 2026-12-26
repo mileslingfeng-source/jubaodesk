@@ -18,6 +18,7 @@ export interface ManagedDevice {
   description?: string;
   osName?: string;
   isOnline: boolean;
+  mobileReady?: boolean;
   lastSeenAt: string;
 }
 

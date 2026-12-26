@@ -100,6 +100,7 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
       await onSaveQuickAccess(false, data.fixedPassword);
       setEditingQuick(false);
     } else {
+      setFixedPwdInput(data.fixedPassword || '');
       setEditingQuick(true);
     }
   };
@@ -135,23 +136,31 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
               <div className="flex items-center justify-between text-[12px] text-slate-500 dark:text-slate-400">
                 <span>您的 ID</span>
                 <button
-                  onClick={() => handleCopy(data.deviceId, 'id', '设备 ID')}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-50 hover:text-blue-700 dark:text-sky-400 dark:hover:bg-sky-500/10 dark:hover:text-sky-300"
+                  disabled={!data.deviceId}
+                  onClick={() => data.deviceId && handleCopy(data.deviceId, 'id', '设备 ID')}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold text-blue-600 transition-colors hover:bg-blue-50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-40 dark:text-sky-400 dark:hover:bg-sky-500/10 dark:hover:text-sky-300"
                 >
                   {copiedField === 'id' ? <Check className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                   {copiedField === 'id' ? '已复制' : '复制'}
                 </button>
               </div>
               <div className="mt-1.5 font-mono text-[30px] font-bold tracking-[0.07em] tabular-nums text-slate-900 dark:text-white">
-                {formatDeviceId(data.deviceId)}
+                {data.deviceId ? formatDeviceId(data.deviceId) : <span className="font-sans text-[18px] font-medium tracking-normal text-slate-400 dark:text-slate-500">引擎初始化中...</span>}
               </div>
             </div>
 
             {/* Random Password */}
             <div className="mt-3 flex items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/90 px-4 py-3 dark:border-white/[0.06] dark:bg-[#090E1A]/90">
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">随机密码</div>
-                <div className="mt-0.5 font-mono text-[16px] font-semibold tracking-widest text-slate-800 dark:text-slate-100">
+                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>随机密码</span>
+                  {data.quickAccessEnabled && (
+                    <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                      固定密码生效中（随机密码已暂停）
+                    </span>
+                  )}
+                </div>
+                <div className={`mt-0.5 font-mono text-[16px] font-semibold tracking-widest ${data.quickAccessEnabled ? 'text-slate-400 line-through dark:text-slate-500' : 'text-slate-800 dark:text-slate-100'}`}>
                   {showPwd ? data.tempPassword : '••••••••'}
                 </div>
               </div>
@@ -164,9 +173,10 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
                   {showPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
                 <button
+                  disabled={data.quickAccessEnabled}
                   onClick={onRefreshPassword}
-                  title="刷新随机密码"
-                  className="rounded-lg p-2 text-slate-500 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-white/[0.07] dark:hover:text-white"
+                  title={data.quickAccessEnabled ? '固定密码生效中，关闭快捷访问后可刷新随机密码' : '刷新随机密码'}
+                  className="rounded-lg p-2 text-slate-500 transition-colors hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-white/[0.07] dark:hover:text-white"
                 >
                   <RefreshCw className="h-4 w-4" />
                 </button>
@@ -201,7 +211,12 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
               </label>
               <button
                 type="button"
-                onClick={() => setEditingQuick((v) => !v)}
+                onClick={() => {
+                  setEditingQuick((v) => {
+                    if (!v) setFixedPwdInput(data.fixedPassword || '');
+                    return !v;
+                  });
+                }}
                 className="text-[11px] font-semibold text-blue-600 hover:text-blue-700 dark:text-sky-400 dark:hover:text-sky-300"
               >
                 {editingQuick ? '收起' : data.quickAccessEnabled ? '修改固定密码' : '配置固定密码'}

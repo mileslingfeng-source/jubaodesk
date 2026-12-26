@@ -1,14 +1,26 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { Suspense, useEffect, useState, useCallback } from 'react';
 import { OfficialSite } from './pages/OfficialSite';
-import { AdminPortal } from './pages/AdminPortal';
 import { AboutPage, ContactPage, TermsPage, PrivacyPage } from './pages/SubPages';
 import { AuthPage } from './pages/AuthPage';
 import { SiteHeader } from './components/SiteHeader';
 import { SiteFooter } from './components/SiteFooter';
 import { DownloadDrawer, ProgressToast, type BagItem } from './components/SiteExtras';
 
+// Lazy-load operator console into an isolated async chunk (never bundled into public entry JS)
+const AdminPortal = React.lazy(() =>
+  import('./pages/AdminPortal').then((m) => ({ default: m.AdminPortal }))
+);
+
 // Hidden operator console hash (never linked from public UI)
 const ADMIN_HASH = (import.meta.env.VITE_ADMIN_HASH || '#jb-ops-console').trim();
+
+const DOWNLOAD_CATALOG: Record<string, { href: string; fileName: string; bytesSize: number }> = {
+  'win-x64': {
+    href: '/download/JubaoDesk-Setup-1.8.4-x64.exe',
+    fileName: 'JubaoDesk-Setup-1.8.4-x64.exe',
+    bytesSize: 139690000,
+  },
+};
 
 export default function App() {
   const isAdminHash = () => window.location.hash === ADMIN_HASH;
@@ -16,7 +28,7 @@ export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.8.3 (x64)', size: '133.2 MB' }]);
+  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.8.4 (x64)', size: '133.2 MB' }]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -72,13 +84,21 @@ export default function App() {
 
   if (isAdmin) {
     return (
-      <AdminPortal
-        onBackHome={() => {
-          window.history.pushState({}, '', '/');
-          setIsAdmin(false);
-          setPathname('/');
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-[#F4F7FB] text-sm font-medium text-slate-500">
+            正在加载控制台...
+          </div>
+        }
+      >
+        <AdminPortal
+          onBackHome={() => {
+            window.history.pushState({}, '', '/');
+            setIsAdmin(false);
+            setPathname('/');
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -94,6 +114,7 @@ export default function App() {
         currentPath={pathname}
         onNavigate={navigate}
         onOpenDownloadDrawer={() => setDrawerOpen(true)}
+        onToast={showToast}
       />
 
       <main className="flex-1">
@@ -128,21 +149,36 @@ export default function App() {
         onClose={() => setDrawerOpen(false)}
         onRemove={(id) => setBag((prev) => prev.filter((i) => i.id !== id))}
         onDownloadAll={() => {
-          fetch('/api/v1/analytics/download', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              version: '1.8.3',
-              fileName: 'JubaoDesk-Setup-1.8.3-x64.exe',
-              bytesSize: 139690000,
-              referrer: document.referrer || '',
-            }),
-          }).catch(() => {});
-          const a = document.createElement('a');
-          a.href = '/download/JubaoDesk-Setup-1.8.3-x64.exe';
-          a.download = 'JubaoDesk-Setup-1.8.3-x64.exe';
-          a.click();
-          showToast('正在下载 JubaoDesk-Setup-1.8.3-x64.exe（官方高速通道）');
+          const targets = bag
+            .map((item) => DOWNLOAD_CATALOG[item.id])
+            .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+          if (targets.length === 0) {
+            showToast('当前清单中没有已发布的安装包');
+            return;
+          }
+          targets.forEach((entry, idx) => {
+            fetch('/api/v1/analytics/download', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                version: '1.8.4',
+                fileName: entry.fileName,
+                bytesSize: entry.bytesSize,
+                referrer: document.referrer || '',
+              }),
+            }).catch(() => {});
+            window.setTimeout(() => {
+              const a = document.createElement('a');
+              a.href = entry.href;
+              a.download = entry.fileName;
+              a.click();
+            }, idx * 250);
+          });
+          showToast(
+            targets.length === 1
+              ? `正在下载 ${targets[0].fileName}（官方高速通道）`
+              : `已开始下载 ${targets.length} 个所选安装包`
+          );
         }}
       />
       <ProgressToast message={toast} />

@@ -149,6 +149,34 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
   const [dbPath, setDbPath] = useState('');
   const [selectedTable, setSelectedTable] = useState('users');
   const [tableRows, setTableRows] = useState<Record<string, unknown>[]>([]);
+  const [tableError, setTableError] = useState('');
+  const [overviewError, setOverviewError] = useState('');
+  const [confirmAction, setConfirmAction] = useState<{
+    type: 'delete_user' | 'delete_device';
+    id: number;
+    label: string;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  // 300ms debounced search queries to avoid flooding backend on every keystroke
+  const [debouncedUserQuery, setDebouncedUserQuery] = useState('');
+  const [debouncedDevQuery, setDebouncedDevQuery] = useState('');
+  const [debouncedLogQuery, setDebouncedLogQuery] = useState('');
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedUserQuery(userQuery), 300);
+    return () => window.clearTimeout(t);
+  }, [userQuery]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedDevQuery(devQuery), 300);
+    return () => window.clearTimeout(t);
+  }, [devQuery]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedLogQuery(logQuery), 300);
+    return () => window.clearTimeout(t);
+  }, [logQuery]);
 
   useEffect(() => {
     const close = () => setOpenMenuKey(null);
@@ -156,67 +184,158 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
     return () => window.removeEventListener('click', close);
   }, []);
 
+  const handleUnauthorized = useCallback(() => {
+    localStorage.removeItem('jb_admin_token');
+    setToken('');
+  }, []);
+
+  const handleAdminLogout = async () => {
+    if (token) {
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    handleUnauthorized();
+  };
+
   const api = useCallback(
     async (path: string, opts: RequestInit = {}) => {
-      const r = await fetch(path, {
-        ...opts,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          ...(opts.headers || {}),
-        },
-      });
-      if (r.status === 401 || r.status === 403) {
-        localStorage.removeItem('jb_admin_token');
-        setToken('');
+      try {
+        const r = await fetch(path, {
+          ...opts,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(opts.headers || {}),
+          },
+        });
+        if (r.status === 401 || r.status === 403) {
+          handleUnauthorized();
+        }
+        const raw = await r.text();
+        let parsed: Record<string, any> = {};
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch {
+          parsed = { ok: false, message: r.ok ? '响应格式异常' : `服务暂时繁忙 (HTTP ${r.status})` };
+        }
+        if (!r.ok && !parsed.message) {
+          parsed.message = `请求失败 (HTTP ${r.status})`;
+        }
+        return parsed;
+      } catch {
+        return { ok: false, message: '网络连接异常，请检查网络后重试' };
       }
-      return r.json();
     },
-    [token]
+    [token, handleUnauthorized]
   );
 
-  const loadAll = useCallback(async () => {
+  const loadActiveTab = useCallback(async () => {
     if (!token) return;
+    if (tab === 'ai_guardian' || tab === 'growth' || tab === 'traffic' || tab === 'security') return;
     setLoading(true);
-    const [ov, us, dv, lg, dbInfo, aiTop] = await Promise.all([
-      api('/api/v1/admin/overview'),
-      api(`/api/v1/admin/users?q=${encodeURIComponent(userQuery)}&status=${userStatus}&page=${userPage}&pageSize=${userPageSize}`),
-      api(`/api/v1/admin/devices?q=${encodeURIComponent(devQuery)}&status=${devStatus}&page=${devPage}&pageSize=${devPageSize}`),
-      api(`/api/v1/admin/login-logs?q=${encodeURIComponent(logQuery)}&status=${logStatus}&page=${logPage}&pageSize=${logPageSize}`),
-      api('/api/v1/admin/db/tables'),
-      api('/internal/ai/issues/top?limit=30&status=all'),
-    ]);
-    if (ov?.kpi) setOverview(ov);
-    if (us?.users) {
-      setUsers(us.users);
-      if (us.pagination) setUserMeta(us.pagination);
+    try {
+      if (tab === 'overview') {
+        setOverviewError('');
+        const [ov, lg] = await Promise.all([
+          api('/api/v1/admin/overview'),
+          api('/api/v1/admin/login-logs?page=1&pageSize=5'),
+        ]);
+        if (ov?.kpi) {
+          setOverview(ov as typeof overview);
+        } else {
+          setOverviewError(ov?.message || '总览数据加载失败，请重试');
+        }
+        if (lg?.logs) setLogs(lg.logs);
+      } else if (tab === 'users') {
+        const us = await api(
+          `/api/v1/admin/users?q=${encodeURIComponent(debouncedUserQuery)}&status=${userStatus}&page=${userPage}&pageSize=${userPageSize}`
+        );
+        if (us?.users) {
+          setUsers(us.users);
+          if (us.pagination) setUserMeta(us.pagination);
+        }
+      } else if (tab === 'devices') {
+        const dv = await api(
+          `/api/v1/admin/devices?q=${encodeURIComponent(debouncedDevQuery)}&status=${devStatus}&page=${devPage}&pageSize=${devPageSize}`
+        );
+        if (dv?.devices) {
+          setDevices(dv.devices);
+          if (dv.pagination) setDevMeta(dv.pagination);
+        }
+      } else if (tab === 'logs') {
+        const lg = await api(
+          `/api/v1/admin/login-logs?q=${encodeURIComponent(debouncedLogQuery)}&status=${logStatus}&page=${logPage}&pageSize=${logPageSize}`
+        );
+        if (lg?.logs) {
+          setLogs(lg.logs);
+          if (lg.pagination) setLogMeta(lg.pagination);
+        }
+      } else if (tab === 'ai_issues') {
+        const aiTop = await api('/internal/ai/issues/top?limit=30&status=all');
+        if (aiTop?.issues) setAiIssues(aiTop.issues);
+      } else if (tab === 'database') {
+        const dbInfo = await api('/api/v1/admin/db/tables');
+        if (dbInfo?.tables) {
+          setDbTables(dbInfo.tables);
+          setDbPath(dbInfo.dbPath || '');
+        }
+      }
+    } finally {
+      setLoading(false);
     }
-    if (dv?.devices) {
-      setDevices(dv.devices);
-      if (dv.pagination) setDevMeta(dv.pagination);
-    }
-    if (lg?.logs) {
-      setLogs(lg.logs);
-      if (lg.pagination) setLogMeta(lg.pagination);
-    }
-    if (dbInfo?.tables) {
-      setDbTables(dbInfo.tables);
-      setDbPath(dbInfo.dbPath || '');
-    }
-    if (aiTop?.issues) setAiIssues(aiTop.issues);
-    setLoading(false);
-  }, [token, api, userQuery, userStatus, userPage, userPageSize, devQuery, devStatus, devPage, devPageSize, logQuery, logStatus, logPage, logPageSize]);
+  }, [
+    token,
+    tab,
+    api,
+    debouncedUserQuery,
+    userStatus,
+    userPage,
+    userPageSize,
+    debouncedDevQuery,
+    devStatus,
+    devPage,
+    devPageSize,
+    debouncedLogQuery,
+    logStatus,
+    logPage,
+    logPageSize,
+  ]);
 
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    loadActiveTab();
+  }, [loadActiveTab]);
 
   useEffect(() => {
     if (!token || tab !== 'database') return;
+    setTableRows([]);
+    setTableError('');
     api(`/api/v1/admin/db/table/${selectedTable}`).then((res) => {
-      if (res?.rows) setTableRows(res.rows);
+      if (Array.isArray(res?.rows)) {
+        setTableRows(res.rows);
+      } else {
+        setTableRows([]);
+        setTableError(res?.message || '读取该数据表失败，请稍后重试');
+      }
     });
   }, [token, tab, selectedTable, api]);
+
+  const executeConfirmAction = async () => {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      if (confirmAction.type === 'delete_user') {
+        await api(`/api/v1/admin/users/${confirmAction.id}`, { method: 'DELETE' });
+      } else {
+        await api(`/api/v1/admin/devices/${confirmAction.id}`, { method: 'DELETE' });
+      }
+      setConfirmAction(null);
+      await loadActiveTab();
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
 
   const exportCsv = () => {
     const headers = ['ID', '用户名', '邮箱', 'IP地址', '国家', '省市', 'ISP', '设备', '状态', '登录时间'];
@@ -260,7 +379,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             <BrandLogo size={34} />
             <div>
               <div className="text-sm font-extrabold text-slate-900">JubaoDesk 总后台</div>
-              <div className="text-[11px] font-medium text-emerald-600">v1.8.3 · 全用户免费</div>
+              <div className="text-[11px] font-medium text-emerald-600">v1.8.4 · 全用户免费</div>
             </div>
           </div>
 
@@ -300,10 +419,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             返回 JubaoDesk 官网
           </button>
           <button
-            onClick={() => {
-              localStorage.removeItem('jb_admin_token');
-              setToken('');
-            }}
+            onClick={handleAdminLogout}
             className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-rose-600 hover:bg-rose-50"
           >
             <LogOut className="h-4 w-4" />
@@ -324,7 +440,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
             </p>
           </div>
           <button
-            onClick={loadAll}
+            onClick={loadActiveTab}
             className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 shadow-xs transition-colors hover:border-blue-300 hover:text-blue-600"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-blue-600' : ''}`} />
@@ -333,9 +449,27 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
         </div>
 
         {/* AI GUARDIAN COMMAND CENTER */}
-        {tab === 'ai_guardian' && <AiGuardianPanel token={token} />}
+        {tab === 'ai_guardian' && <AiGuardianPanel token={token} onUnauthorized={handleUnauthorized} />}
 
         {/* OVERVIEW */}
+        {tab === 'overview' && !overview && (
+          <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-xs text-slate-500 shadow-xs">
+            {overviewError ? (
+              <div className="space-y-3">
+                <div className="font-semibold text-rose-600">{overviewError}</div>
+                <button
+                  type="button"
+                  onClick={loadActiveTab}
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  重新加载大盘
+                </button>
+              </div>
+            ) : (
+              '正在加载全局运营大盘数据...'
+            )}
+          </div>
+        )}
         {tab === 'overview' && overview && (
           <div className="space-y-7">
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-4">
@@ -396,23 +530,30 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
               <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs xl:col-span-7">
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                   <Globe className="h-4.5 w-4.5 text-blue-600" />
-                  用户登录国家 / 地区地理分布
+                  访客与登录国家 / 地区地理分布
                 </div>
                 <div className="mt-5 space-y-4">
-                  {overview.countryStats.map((cs) => (
-                    <div key={cs.country} className="flex items-center gap-4 text-xs">
-                      <span className="w-40 truncate font-semibold text-slate-700">{cs.country}</span>
-                      <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
-                        <motion.div
-                          initial={{ width: 0 }}
-                          animate={{ width: `${Math.min(100, Math.max(10, (cs.count / Math.max(1, overview.kpi.totalLogins)) * 100))}%` }}
-                          transition={{ duration: 0.6 }}
-                          className="h-full rounded-full bg-gradient-to-r from-blue-600 to-sky-400"
-                        />
+                  {(() => {
+                    const geoDenom = Math.max(
+                      1,
+                      (overview.kpi.totalVisits || 0) + overview.kpi.totalLogins,
+                      ...overview.countryStats.map((c) => c.count)
+                    );
+                    return overview.countryStats.map((cs) => (
+                      <div key={cs.country} className="flex items-center gap-4 text-xs">
+                        <span className="w-40 truncate font-semibold text-slate-700">{cs.country}</span>
+                        <div className="h-3 flex-1 overflow-hidden rounded-full bg-slate-100">
+                          <motion.div
+                            initial={{ width: 0 }}
+                            animate={{ width: `${Math.min(100, Math.max(8, (cs.count / geoDenom) * 100))}%` }}
+                            transition={{ duration: 0.6 }}
+                            className="h-full rounded-full bg-gradient-to-r from-blue-600 to-sky-400"
+                          />
+                        </div>
+                        <span className="w-14 text-right font-mono font-semibold text-slate-600">{cs.count} 次</span>
                       </div>
-                      <span className="w-14 text-right font-mono font-semibold text-slate-600">{cs.count} 次</span>
-                    </div>
-                  ))}
+                    ));
+                  })()}
                 </div>
               </div>
 
@@ -580,7 +721,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
                                             method: 'PUT',
                                             body: JSON.stringify({ status: u.status === 'active' ? 'disabled' : 'active' }),
                                           });
-                                          loadAll();
+                                          loadActiveTab();
                                         }}
                                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                                       >
@@ -598,10 +739,13 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
                                       </button>
                                       <div className="my-1 border-t border-slate-100" />
                                       <button
-                                        onClick={async () => {
+                                        onClick={() => {
                                           setOpenMenuKey(null);
-                                          await api(`/api/v1/admin/users/${u.id}`, { method: 'DELETE' });
-                                          loadAll();
+                                          setConfirmAction({
+                                            type: 'delete_user',
+                                            id: u.id,
+                                            label: `${u.username} (${u.email})`,
+                                          });
                                         }}
                                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50"
                                       >
@@ -742,10 +886,13 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
                                     </button>
                                     <div className="my-1 border-t border-slate-100" />
                                     <button
-                                      onClick={async () => {
+                                      onClick={() => {
                                         setOpenMenuKey(null);
-                                        await api(`/api/v1/admin/devices/${d.id}`, { method: 'DELETE' });
-                                        loadAll();
+                                        setConfirmAction({
+                                          type: 'delete_device',
+                                          id: d.id,
+                                          label: `${d.name} (${d.remote_id})`,
+                                        });
                                       }}
                                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-rose-600 hover:bg-rose-50"
                                     >
@@ -946,7 +1093,7 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
                                     method: 'PUT',
                                     body: JSON.stringify({ status: iss.status === 'resolved' ? 'open' : 'resolved' }),
                                   });
-                                  loadAll();
+                                  loadActiveTab();
                                 }}
                                 className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
                               >
@@ -1008,7 +1155,9 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
               ))}
             </div>
             <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-xs">
-              {tableRows.length === 0 ? (
+              {tableError ? (
+                <div className="py-12 text-center text-xs text-rose-600 font-semibold">{tableError}</div>
+              ) : tableRows.length === 0 ? (
                 <div className="py-12 text-center text-xs text-slate-400">当前数据表暂无记录</div>
               ) : (
                 <table className="w-full text-left text-xs">
@@ -1038,6 +1187,45 @@ export function AdminPortal({ onBackHome }: { onBackHome: () => void }) {
           </div>
         )}
       </main>
+
+      {/* Custom Two-Step Confirmation Modal (Zero native confirm()) */}
+      {confirmAction && (
+        <div
+          onClick={() => !confirmBusy && setConfirmAction(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <h3 className="text-base font-bold text-slate-900">
+              {confirmAction.type === 'delete_user' ? '确认删除该用户账号？' : '确认移除该托管设备？'}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600">
+              即将永久{confirmAction.type === 'delete_user' ? '删除账号' : '移除设备'}「
+              <strong className="text-slate-900">{confirmAction.label}</strong>」，此操作不可撤销。
+            </p>
+            <div className="mt-6 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmAction(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={executeConfirmAction}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {confirmBusy ? '执行中...' : '确认执行'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 2 * 1024 * 1024; // 2 MB frame guard
 const TICKET_TTL_MS = 120 * 1000;
+const MAX_TICKETS = 5000;
 
 const tickets = new Map(); // ticket -> { remoteId, mode, expiresAt }
 const hosts = new Map(); // remoteId -> WsConn
@@ -16,6 +17,11 @@ function pruneTickets() {
 
 export function issueMobileSessionTicket(remoteId, mode = 'desktop') {
   pruneTickets();
+  while (tickets.size >= MAX_TICKETS) {
+    const oldestKey = tickets.keys().next().value;
+    if (oldestKey === undefined) break;
+    tickets.delete(oldestKey);
+  }
   const cleanId = String(remoteId || '').replace(/\D/g, '');
   const ticket = crypto.randomBytes(24).toString('hex');
   tickets.set(ticket, {
@@ -70,6 +76,7 @@ class WsConn {
     this.buffer = Buffer.alloc(0);
     this.fragOpcode = 0;
     this.fragChunks = [];
+    this.fragBytes = 0;
     this.lastPong = Date.now();
     this.peer = null;
     this.onText = null;
@@ -218,14 +225,25 @@ class WsConn {
       if (opcode !== 0x0) {
         this.fragOpcode = opcode;
         this.fragChunks = [payload];
+        this.fragBytes = payload.length;
       } else {
         this.fragChunks.push(payload);
+        this.fragBytes += payload.length;
+      }
+
+      if (this.fragBytes > MAX_FRAME_BYTES) {
+        this.fragChunks = [];
+        this.fragBytes = 0;
+        this.fragOpcode = 0;
+        this.close(1009, 'Frame too large');
+        return;
       }
 
       if (fin) {
         const full = this.fragChunks.length === 1 ? this.fragChunks[0] : Buffer.concat(this.fragChunks);
         const op = this.fragOpcode;
         this.fragChunks = [];
+        this.fragBytes = 0;
         this.fragOpcode = 0;
         if (op === 0x1 && this.onText) {
           this.onText(full.toString('utf8'));
@@ -240,7 +258,25 @@ class WsConn {
 const ipWsCounts = new Map();
 const MAX_WS_PER_IP = 30;
 
-export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange } = {}) {
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function defaultTrustedClientIp(req) {
+  const remote = String(req.socket?.remoteAddress || '127.0.0.1').trim();
+  if (LOOPBACK_ADDRS.has(remote)) {
+    const realIp = req.headers['x-real-ip'];
+    const cfIp = process.env.TRUST_CF_HEADER === 'true' ? req.headers['cf-connecting-ip'] : undefined;
+    const picked = realIp || cfIp;
+    if (picked) return String(Array.isArray(picked) ? picked[0] : picked).split(',')[0].trim();
+  }
+  const clean = remote.replace(/^::ffff:/, '');
+  return clean === '::1' ? '127.0.0.1' : clean || '127.0.0.1';
+}
+
+export function attachMobileWsRelay(
+  server,
+  { verifyHostAuth, onHostStatusChange, onHostKeepalive, getClientIp } = {}
+) {
+  const resolveIp = typeof getClientIp === 'function' ? getClientIp : defaultTrustedClientIp;
   // Periodic keepalive ping
   const timer = setInterval(() => {
     const now = Date.now();
@@ -251,8 +287,21 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
         continue;
       }
       host.ping();
+      if (onHostKeepalive) {
+        try {
+          onHostKeepalive(id);
+        } catch {
+          // ignore
+        }
+      }
       if (host.peer && !host.peer.closed) {
-        host.peer.ping();
+        if (now - host.peer.lastPong > 90_000) {
+          const zombie = host.peer;
+          host.peer = null;
+          zombie.close(1001, 'timeout');
+        } else {
+          host.peer.ping();
+        }
       }
     }
   }, 25_000);
@@ -282,14 +331,7 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
         return;
       }
 
-      const wsIp = String(
-        req.headers['cf-connecting-ip'] ||
-          req.headers['x-real-ip'] ||
-          socket.remoteAddress ||
-          '127.0.0.1'
-      )
-        .split(',')[0]
-        .trim();
+      const wsIp = resolveIp(req);
       const curWsCount = ipWsCounts.get(wsIp) || 0;
       if (curWsCount >= MAX_WS_PER_IP) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
@@ -303,6 +345,7 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
         else ipWsCounts.set(wsIp, left);
       });
 
+      let ticketRec = null;
       if (role === 'host') {
         const hostSecret = String(url.searchParams.get('hostSecret') || '');
         if (!verifyHostAuth(deviceId, hostSecret)) {
@@ -319,6 +362,7 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
           socket.destroy();
           return;
         }
+        ticketRec = rec;
         // Keep ticket valid for brief reconnects within TTL
       }
 
@@ -381,7 +425,7 @@ export function attachMobileWsRelay(server, { verifyHostAuth, onHostStatusChange
           conn.peer = null;
         };
       } else {
-        const mode = url.searchParams.get('mode') || 'desktop';
+        const mode = ticketRec.mode;
         const quality = url.searchParams.get('quality') || 'auto';
         const clientName = url.searchParams.get('clientName') || '移动端设备';
         const host = hosts.get(deviceId);

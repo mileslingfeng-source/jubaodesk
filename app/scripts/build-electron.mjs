@@ -31,6 +31,9 @@ await esbuild.build({
   outExtension: { '.js': '.cjs' },
   external: ['electron'],
   sourcemap: false,
+  minify: true,
+  drop: ['console', 'debugger'],
+  legalComments: 'none',
   target: 'node20',
   define: {
     __JUBAODESK_HOST__: JSON.stringify(serverHost),

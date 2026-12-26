@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { sanitizePayload, computeFingerprint } from './telemetry-core.mjs';
+import { fileURLToPath } from 'node:url';
+import { sanitizePayload, sanitizeString, computeFingerprint } from './telemetry-core.mjs';
+
+const BACKEND_ROOT_REAL = fs.realpathSync(path.dirname(fileURLToPath(import.meta.url)));
+const MAX_SNIPPET_FILE_BYTES = 512 * 1024;
+const ALLOWED_SNIPPET_EXTS = new Set(['.mjs', '.js']);
 
 export function initTelemetrySchema(db) {
   db.exec(`
@@ -55,19 +60,30 @@ export function initTelemetrySchema(db) {
   `);
 }
 
-function extractLocalCodeSnippet(filePath, lineNum, radius = 3) {
+export function extractLocalCodeSnippet(filePath, lineNum, radius = 3) {
   try {
-    if (!filePath || !lineNum || lineNum <= 0) return null;
+    if (!filePath || typeof filePath !== 'string' || !lineNum || lineNum <= 0) return null;
     const clean = filePath.replace(/^file:\/\//, '').replace(/^\/([A-Za-z]:)/, '$1');
-    if (!fs.existsSync(clean)) return null;
-    const lines = fs.readFileSync(clean, 'utf8').split('\n');
+    const resolved = fs.realpathSync(clean);
+    const rootWithSep = BACKEND_ROOT_REAL.endsWith(path.sep)
+      ? BACKEND_ROOT_REAL
+      : BACKEND_ROOT_REAL + path.sep;
+    const isWindows = process.platform === 'win32';
+    const normResolved = isWindows ? resolved.toLowerCase() : resolved;
+    const normRootWithSep = isWindows ? rootWithSep.toLowerCase() : rootWithSep;
+    if (!normResolved.startsWith(normRootWithSep)) return null;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!ALLOWED_SNIPPET_EXTS.has(ext)) return null;
+    const st = fs.statSync(resolved);
+    if (!st.isFile() || st.size > MAX_SNIPPET_FILE_BYTES) return null;
+    const lines = fs.readFileSync(resolved, 'utf8').split('\n');
     const start = Math.max(1, lineNum - radius);
     const end = Math.min(lines.length, lineNum + radius);
     const snippet = [];
     for (let i = start; i <= end; i++) {
       snippet.push(`${i === lineNum ? '>' : ' '} ${i} | ${lines[i - 1]}`);
     }
-    return snippet.join('\n');
+    return sanitizeString(snippet.join('\n'));
   } catch {
     return null;
   }
@@ -121,8 +137,8 @@ export function ingestTelemetryEvents(db, rawEvents) {
       const userId = String(ev.user?.id || ev.context?.deviceId || '');
       const addCount = 1 + Math.max(0, Number(ev.suppressed_count || 0));
 
-      // Enrich server-side frames with code_snippet when local source is readable
-      if (Array.isArray(ev.error?.frames)) {
+      // Enrich server-side frames with code_snippet ONLY for backend service events
+      if (service === 'jubaodesk-backend' && Array.isArray(ev.error?.frames)) {
         for (const f of ev.error.frames.slice(0, 5)) {
           if (!f.code_snippet && f.file && f.line) {
             const snip = extractLocalCodeSnippet(f.file, f.line);

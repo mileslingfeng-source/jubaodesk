@@ -16,16 +16,20 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run Backend Telemetry & Security Unit Tests
-        run: node --test backend/telemetry.test.mjs
+      - name: Run Backend Telemetry, Guardian & Security Unit Tests
+        run: node --test backend/telemetry.test.mjs backend/guardian.test.mjs backend/security.test.mjs
 
       - name: Static Guard (UTF-8, Dark-Mode Contrast & Zero-Secret Scan)
         run: |
           python3 -c "
           import os, re, sys
           bad_utf8, bad_grad, leaks = [], [], []
-          secret_pats = [r'45\.39\.199\.173', r'Hu@K0Qa', r'ySyxEO0nwiMtu8M1', r'ams_iazxnrHrRKpco']
-          for root in ['backend', 'web/src', 'app/src', 'app/electron']:
+          secret_pats = [
+              r'ams_[A-Za-z0-9_-]{12,}',
+              r'sk-[A-Za-z0-9]{20,}',
+              r'BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY',
+          ]
+          for root in ['backend', 'web/src', 'app/src', 'app/electron', 'mobile/src']:
               for dp, _, fns in os.walk(root):
                   for fn in fns:
                       if not fn.endswith(('.ts', '.tsx', '.mjs', '.js', '.css', '.html')): continue
@@ -44,10 +48,24 @@ jobs:
               sys.exit(1)
           "
 
-      - name: Build Web Portal
+      - name: Typecheck & Build Web Portal
         working-directory: web
-        run: npm ci && npm run build
+        run: npm ci && npx tsc --noEmit && npm run build
 
-      - name: Build Desktop App
+      - name: Typecheck & Build Desktop App
         working-directory: app
-        run: npm ci && npm run build
+        run: npm ci && npx tsc --noEmit && npm run build
+
+      - name: Typecheck & Build Mobile App
+        working-directory: mobile
+        run: npm ci && npx tsc --noEmit && npm run build
+
+      - name: Verify Zero Source Maps in Production Bundles
+        run: |
+          MAPS=$(find web/dist app/dist app/dist-electron mobile/dist -type f -name '*.map' 2>/dev/null || true)
+          if [ -n "$MAPS" ]; then
+            echo "Found forbidden .map files in production output:"
+            echo "$MAPS"
+            exit 1
+          fi
+          echo "Zero .map files verified across web, app, and mobile."

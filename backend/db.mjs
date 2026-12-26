@@ -6,7 +6,8 @@ import path from 'node:path';
 const DATA_DIR = path.resolve(import.meta.dirname, 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-export const DB_PATH = path.join(DATA_DIR, 'jubaodesk.db');
+export const DB_PATH = process.env.JUBAODESK_DB_PATH || path.join(DATA_DIR, 'jubaodesk.db');
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
@@ -52,7 +53,7 @@ db.exec(`
     description TEXT DEFAULT '',
     os_name TEXT DEFAULT 'Windows',
     hostname TEXT DEFAULT '',
-    is_online INTEGER NOT NULL DEFAULT 1,
+    is_online INTEGER NOT NULL DEFAULT 0,
     last_seen_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,

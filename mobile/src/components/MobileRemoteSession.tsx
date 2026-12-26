@@ -8,59 +8,327 @@ import {
   Pointer,
   AlertTriangle,
   Wifi,
+  SlidersHorizontal,
+  RotateCw,
+  ZoomIn,
+  X,
+  ChevronUp,
+  ChevronDown,
+  Send,
+  Sparkles,
 } from 'lucide-react';
+import { StatusBar } from '@capacitor/status-bar';
+import { ScreenOrientation } from '@capacitor/screen-orientation';
+import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { API_BASE, formatDeviceId } from '../lib/api';
+
+export type DisplayQuality = 'auto' | 'best' | 'speed';
 
 interface Props {
   remoteId: string;
   alias: string;
   mode: 'desktop' | 'file' | 'view';
   sessionTicket: string;
-  displayQuality: 'auto' | 'best' | 'speed';
+  displayQuality: DisplayQuality;
   touchMode: 'touchpad' | 'direct';
   onDisconnect: () => void;
+  onReconnect?: () => Promise<string | null>;
+  onChangeQuality?: (quality: DisplayQuality) => void;
   onToast: (msg: string) => void;
 }
 
 type ConnState = 'connecting' | 'streaming' | 'error' | 'ended';
+
+interface ViewportState {
+  scale: number;
+  tx: number;
+  ty: number;
+}
+
+interface FabPos {
+  side: 'left' | 'right';
+  yRatio: number; // 0.12 .. 0.88
+}
+
+interface TwoFingerState {
+  initDist: number;
+  initMid: { x: number; y: number };
+  initViewport: ViewportState;
+  lastMidY: number;
+  startTime: number;
+  moved: boolean;
+  isPinching: boolean;
+}
+
+const FAB_POS_KEY = 'jb_mobile_fab_pos_v1';
+const FAB_SIZE = 44;
+const FAB_MARGIN = 12;
+const MIN_SCALE = 1.0;
+const MAX_SCALE = 4.0;
+const ZOOM_STEPS = [1.0, 1.6, 2.5];
+
+const HOTKEYS = [
+  'Esc',
+  'Win',
+  'Enter',
+  'Backspace',
+  'Tab',
+  'Ctrl+C',
+  'Ctrl+V',
+  'Ctrl+Z',
+  'Alt+Tab',
+  'Win+D',
+  'Ctrl+Alt+Del',
+];
+
+const KBD_QUICK_KEYS = ['Esc', 'Enter', 'Backspace', 'Tab', 'Ctrl+C', 'Ctrl+V'];
+
+function loadFabPos(): FabPos {
+  try {
+    const raw = localStorage.getItem(FAB_POS_KEY);
+    if (!raw) return { side: 'right', yRatio: 0.5 };
+    const parsed = JSON.parse(raw) as Partial<FabPos>;
+    const side = parsed.side === 'left' ? 'left' : 'right';
+    const yRatio =
+      typeof parsed.yRatio === 'number' && Number.isFinite(parsed.yRatio)
+        ? Math.max(0.12, Math.min(0.88, parsed.yRatio))
+        : 0.5;
+    return { side, yRatio };
+  } catch {
+    return { side: 'right', yRatio: 0.5 };
+  }
+}
+
+function saveFabPos(pos: FabPos) {
+  try {
+    localStorage.setItem(FAB_POS_KEY, JSON.stringify(pos));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function safeHaptic(style: ImpactStyle = ImpactStyle.Light) {
+  try {
+    await Haptics.impact({ style });
+  } catch {
+    // web fallback ignore
+  }
+}
 
 export function MobileRemoteSession({
   remoteId,
   alias,
   mode,
   sessionTicket,
-  displayQuality,
+  displayQuality: initialQuality,
   touchMode: initialTouchMode,
   onDisconnect,
+  onReconnect,
+  onChangeQuality,
   onToast,
 }: Props) {
   const [elapsed, setElapsed] = useState('00:00');
   const [connState, setConnState] = useState<ConnState>('connecting');
   const [statusMsg, setStatusMsg] = useState('正在建立端到端实时通道...');
   const [touchMode, setTouchMode] = useState<'touchpad' | 'direct'>(initialTouchMode);
+  const [quality, setQuality] = useState<DisplayQuality>(initialQuality);
+  const [activeTicket, setActiveTicket] = useState(sessionTicket);
+  const [reconnecting, setReconnecting] = useState(false);
+
   const [frameUrl, setFrameUrl] = useState<string>('');
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [cursor, setCursor] = useState({ x: 0.5, y: 0.5 });
-  const [showKeyboard, setShowKeyboard] = useState(false);
-  const [kbdText, setKbdText] = useState('');
   const [retrySeq, setRetrySeq] = useState(0);
 
+  // Immersive UI states
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [showKeyboard, setShowKeyboard] = useState(false);
+  const [kbdText, setKbdText] = useState('');
+  const [kbdBottomOffset, setKbdBottomOffset] = useState(0);
+  const [pillFaded, setPillFaded] = useState(false);
+  const [fabFaded, setFabFaded] = useState(false);
+  const [isLandscape, setIsLandscape] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth > window.innerHeight
+  );
+
+  // Viewport transform state
+  const [viewport, setViewport] = useState<ViewportState>({ scale: 1, tx: 0, ty: 0 });
+  const transformRef = useRef<ViewportState>({ scale: 1, tx: 0, ty: 0 });
+
+  // FAB position & drag state
+  const [fabPos, setFabPos] = useState<FabPos>(loadFabPos);
+  const [fabDragXY, setFabDragXY] = useState<{ x: number; y: number } | null>(null);
+  const fabDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    curX: number;
+    curY: number;
+    dragging: boolean;
+  } | null>(null);
+  const fabIdleTimerRef = useRef<number | null>(null);
+  const pillFadeTimerRef = useRef<number | null>(null);
+  const fabTouchHandledAtRef = useRef(0);
+  const switchingQualityRef = useRef(false);
+
+  // Core refs
   const wsRef = useRef<WebSocket | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const prevUrlRef = useRef<string>('');
+  const currentUrlRef = useRef<string>('');
+  const pendingRevokeUrlRef = useRef<string>('');
   const startedAt = useRef(Date.now());
   const frameCountRef = useRef(0);
   const lastMoveSentRef = useRef(0);
+  const cursorRef = useRef({ x: 0.5, y: 0.5 });
+  const kbdInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Touch gesture refs
+  // Touch gesture state machine refs
   const touchStartRef = useRef<{ x: number; y: number; time: number; moved: boolean } | null>(null);
   const lastTouchRef = useRef<{ x: number; y: number } | null>(null);
-  const lastTapTimeRef = useRef(0);
+  const twoFingerRef = useRef<TwoFingerState | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
-  const twoFingerYRef = useRef<number | null>(null);
-  const cursorRef = useRef({ x: 0.5, y: 0.5 });
+  const singleTapTimerRef = useRef<number | null>(null);
+  const lastTapAtRef = useRef(0);
+
+  // Sync external ticket / quality changes
+  useEffect(() => {
+    setActiveTicket(sessionTicket);
+  }, [sessionTicket]);
+
+  useEffect(() => {
+    setQuality(initialQuality);
+  }, [initialQuality]);
+
+  // Hide StatusBar on mount, restore StatusBar & ScreenOrientation on unmount
+  useEffect(() => {
+    try {
+      StatusBar.hide().catch(() => {});
+    } catch {
+      // web fallback ignore
+    }
+    return () => {
+      try {
+        StatusBar.show().catch(() => {});
+      } catch {
+        // ignore
+      }
+      try {
+        ScreenOrientation.unlock().catch(() => {});
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  // Clamp viewport strictly inside stage bounds so PC screen cannot be dragged off into black space
+  const clampViewport = useCallback((scale: number, tx: number, ty: number): ViewportState => {
+    const clampedScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale));
+    if (clampedScale <= 1.02) {
+      return { scale: 1, tx: 0, ty: 0 };
+    }
+    const stage = stageRef.current;
+    const img = imgRef.current;
+    const stageW = stage?.clientWidth || window.innerWidth;
+    const stageH = stage?.clientHeight || window.innerHeight;
+    const baseW = img?.offsetWidth || stageW;
+    const baseH = img?.offsetHeight || stageH;
+
+    const maxTx = Math.max(0, (baseW * clampedScale - stageW) / 2);
+    const maxTy = Math.max(0, (baseH * clampedScale - stageH) / 2);
+
+    return {
+      scale: clampedScale,
+      tx: Math.max(-maxTx, Math.min(maxTx, tx)),
+      ty: Math.max(-maxTy, Math.min(maxTy, ty)),
+    };
+  }, []);
+
+  const applyViewport = useCallback((next: ViewportState) => {
+    transformRef.current = next;
+    setViewport(next);
+  }, []);
+
+  // Re-clamp viewport & update landscape flag on resize / orientationchange
+  useEffect(() => {
+    const handleResize = () => {
+      setIsLandscape(window.innerWidth > window.innerHeight);
+      window.requestAnimationFrame(() => {
+        const cur = transformRef.current;
+        applyViewport(clampViewport(cur.scale, cur.tx, cur.ty));
+      });
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
+    };
+  }, [applyViewport, clampViewport]);
+
+  // Track visualViewport so keyboard bar floats cleanly above soft keyboard
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const updateOffset = () => {
+      const keyboardH = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      setKbdBottomOffset(keyboardH);
+    };
+    updateOffset();
+    vv.addEventListener('resize', updateOffset);
+    vv.addEventListener('scroll', updateOffset);
+    return () => {
+      vv.removeEventListener('resize', updateOffset);
+      vv.removeEventListener('scroll', updateOffset);
+    };
+  }, []);
+
+  // Auto-fade status pill 4s after stable streaming
+  useEffect(() => {
+    if (pillFadeTimerRef.current !== null) {
+      window.clearTimeout(pillFadeTimerRef.current);
+      pillFadeTimerRef.current = null;
+    }
+    if (connState === 'streaming' && !panelOpen) {
+      setPillFaded(false);
+      pillFadeTimerRef.current = window.setTimeout(() => {
+        setPillFaded(true);
+      }, 4000);
+    } else {
+      setPillFaded(false);
+    }
+    return () => {
+      if (pillFadeTimerRef.current !== null) {
+        window.clearTimeout(pillFadeTimerRef.current);
+      }
+    };
+  }, [connState, panelOpen]);
+
+  // FAB idle auto-fade (3s)
+  const resetFabIdleTimer = useCallback(() => {
+    setFabFaded(false);
+    if (fabIdleTimerRef.current !== null) {
+      window.clearTimeout(fabIdleTimerRef.current);
+      fabIdleTimerRef.current = null;
+    }
+    if (!panelOpen) {
+      fabIdleTimerRef.current = window.setTimeout(() => {
+        setFabFaded(true);
+      }, 3000);
+    }
+  }, [panelOpen]);
+
+  useEffect(() => {
+    resetFabIdleTimer();
+    return () => {
+      if (fabIdleTimerRef.current !== null) {
+        window.clearTimeout(fabIdleTimerRef.current);
+      }
+    };
+  }, [resetFabIdleTimer]);
 
   const sendCmd = useCallback((payload: Record<string, unknown>) => {
     const ws = wsRef.current;
@@ -92,9 +360,9 @@ export function MobileRemoteSession({
     const wsUrl =
       `${wsBase}/ws/mobile?role=controller` +
       `&deviceId=${encodeURIComponent(remoteId)}` +
-      `&ticket=${encodeURIComponent(sessionTicket)}` +
+      `&ticket=${encodeURIComponent(activeTicket)}` +
       `&mode=${encodeURIComponent(mode)}` +
-      `&quality=${encodeURIComponent(displayQuality)}` +
+      `&quality=${encodeURIComponent(quality)}` +
       `&clientName=${encodeURIComponent(clientName)}`;
 
     const ws = new WebSocket(wsUrl);
@@ -108,12 +376,19 @@ export function MobileRemoteSession({
     }, 5000);
 
     let gotFirstFrame = false;
-    const firstFrameTimer = window.setTimeout(() => {
+    let firstFrameTimer: number | null = window.setTimeout(() => {
       if (!gotFirstFrame) {
         setConnState((prev) => (prev === 'streaming' ? prev : 'error'));
         setStatusMsg('等待目标电脑画面超时，请确认电脑已解锁桌面且已打开最新版 JubaoDesk');
       }
     }, 10000);
+
+    const clearFirstFrameTimer = () => {
+      if (firstFrameTimer !== null) {
+        window.clearTimeout(firstFrameTimer);
+        firstFrameTimer = null;
+      }
+    };
 
     ws.onopen = () => {
       setStatusMsg('已连接中继，等待桌面首帧画面...');
@@ -122,12 +397,15 @@ export function MobileRemoteSession({
     ws.onmessage = (evt) => {
       if (evt.data instanceof Blob) {
         gotFirstFrame = true;
-        window.clearTimeout(firstFrameTimer);
+        clearFirstFrameTimer();
         const nextUrl = URL.createObjectURL(evt.data);
-        const oldUrl = prevUrlRef.current;
-        prevUrlRef.current = nextUrl;
+        // Defer revoking previous Blob URL until the new <img> finishes loading (prevents WKWebView flicker)
+        if (pendingRevokeUrlRef.current && pendingRevokeUrlRef.current !== currentUrlRef.current) {
+          URL.revokeObjectURL(pendingRevokeUrlRef.current);
+        }
+        pendingRevokeUrlRef.current = currentUrlRef.current;
+        currentUrlRef.current = nextUrl;
         setFrameUrl(nextUrl);
-        if (oldUrl) URL.revokeObjectURL(oldUrl);
         frameCountRef.current += 1;
         setConnState('streaming');
         return;
@@ -140,9 +418,11 @@ export function MobileRemoteSession({
           } else if (msg.type === 'connected') {
             setStatusMsg('握手成功，正在加载实时桌面...');
           } else if (msg.type === 'error') {
+            clearFirstFrameTimer();
             setConnState('error');
             setStatusMsg(String(msg.message || '目标主机暂不可达'));
           } else if (msg.type === 'session_end') {
+            clearFirstFrameTimer();
             setConnState('ended');
             setStatusMsg(String(msg.reason || '远程会话已结束'));
           }
@@ -153,29 +433,97 @@ export function MobileRemoteSession({
     };
 
     ws.onerror = () => {
+      clearFirstFrameTimer();
       setConnState((prev) => (prev === 'ended' ? prev : 'error'));
       setStatusMsg('实时通道连接异常，请检查网络或确认目标电脑已启动新版 JubaoDesk');
     };
 
     ws.onclose = () => {
+      clearFirstFrameTimer();
       setConnState((prev) => (prev === 'error' || prev === 'ended' ? prev : 'ended'));
     };
 
     return () => {
       window.clearInterval(pingTimer);
-      window.clearTimeout(firstFrameTimer);
+      clearFirstFrameTimer();
       try {
         ws.close();
       } catch {
         // ignore
       }
       wsRef.current = null;
-      if (prevUrlRef.current) {
-        URL.revokeObjectURL(prevUrlRef.current);
-        prevUrlRef.current = '';
+      if (pendingRevokeUrlRef.current) {
+        URL.revokeObjectURL(pendingRevokeUrlRef.current);
+        pendingRevokeUrlRef.current = '';
+      }
+      if (currentUrlRef.current) {
+        URL.revokeObjectURL(currentUrlRef.current);
+        currentUrlRef.current = '';
       }
     };
-  }, [remoteId, sessionTicket, mode, displayQuality, retrySeq]);
+  }, [remoteId, activeTicket, mode, quality, retrySeq]);
+
+  const handleImgLoad = useCallback(() => {
+    if (pendingRevokeUrlRef.current && pendingRevokeUrlRef.current !== currentUrlRef.current) {
+      URL.revokeObjectURL(pendingRevokeUrlRef.current);
+      pendingRevokeUrlRef.current = '';
+    }
+  }, []);
+
+  // Reconnect with fresh sessionTicket if onReconnect callback is provided
+  const handleReconnect = useCallback(async () => {
+    if (reconnecting) return;
+    if (onReconnect) {
+      setReconnecting(true);
+      setConnState('connecting');
+      setStatusMsg('正在重新验证并获取加密通道...');
+      try {
+        const freshTicket = await onReconnect();
+        if (freshTicket) {
+          if (freshTicket === activeTicket) {
+            setRetrySeq((n) => n + 1);
+          } else {
+            setActiveTicket(freshTicket);
+          }
+        } else {
+          setConnState('error');
+          setStatusMsg('无法刷新连接凭证，请返回列表重新发起连接');
+        }
+      } catch {
+        setConnState('error');
+        setStatusMsg('网络异常，请稍后重试');
+      } finally {
+        setReconnecting(false);
+      }
+    } else {
+      setRetrySeq((n) => n + 1);
+    }
+  }, [activeTicket, onReconnect, reconnecting]);
+
+  // Clear all gesture timers cleanly (used on touchcancel & unmount)
+  const clearAllGestureTimers = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    if (singleTapTimerRef.current !== null) {
+      window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearAllGestureTimers();
+    };
+  }, [clearAllGestureTimers]);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
 
   const mapPointToNormalized = (clientX: number, clientY: number): { x: number; y: number } => {
     const el = imgRef.current || stageRef.current;
@@ -186,27 +534,83 @@ export function MobileRemoteSession({
     return { x: nx, y: ny };
   };
 
-  const clearLongPress = () => {
-    if (longPressTimerRef.current !== null) {
-      window.clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-  };
+  // Edge Auto-Pan when zoomed in & moving cursor in touchpad mode
+  const maybeEdgeAutoPan = useCallback(
+    (pt: { x: number; y: number }) => {
+      const cur = transformRef.current;
+      if (cur.scale <= 1.05) return;
+      const stage = stageRef.current;
+      const img = imgRef.current;
+      if (!stage || !img) return;
+      const stageRect = stage.getBoundingClientRect();
+      const imgRect = img.getBoundingClientRect();
+      const screenX = imgRect.left + pt.x * imgRect.width;
+      const screenY = imgRect.top + pt.y * imgRect.height;
 
+      const marginX = stageRect.width * 0.12;
+      const marginY = stageRect.height * 0.12;
+      let panDx = 0;
+      let panDy = 0;
+
+      if (screenX < stageRect.left + marginX) {
+        panDx = (stageRect.left + marginX - screenX) * 0.35;
+      } else if (screenX > stageRect.right - marginX) {
+        panDx = (stageRect.right - marginX - screenX) * 0.35;
+      }
+      if (screenY < stageRect.top + marginY) {
+        panDy = (stageRect.top + marginY - screenY) * 0.35;
+      } else if (screenY > stageRect.bottom - marginY) {
+        panDy = (stageRect.bottom - marginY - screenY) * 0.35;
+      }
+
+      if (panDx !== 0 || panDy !== 0) {
+        applyViewport(clampViewport(cur.scale, cur.tx + panDx, cur.ty + panDy));
+      }
+    },
+    [applyViewport, clampViewport]
+  );
+
+  // Stage Touch Handlers (Zero-Conflict Gesture State Machine)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (mode === 'view') return;
-    clearLongPress();
-
-    if (e.touches.length === 2) {
-      const avgY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      twoFingerYRef.current = avgY;
-      touchStartRef.current = null;
+    // Tapping blank canvas closes open floating panel cleanly without triggering remote click
+    if (panelOpen) {
+      setPanelOpen(false);
+      setConfirmDisconnect(false);
       return;
     }
 
+    clearLongPress();
+
+    // Two fingers down: pinch-zoom / pan / scroll / two-finger right-click
+    if (e.touches.length === 2) {
+      if (singleTapTimerRef.current !== null) {
+        window.clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+      touchStartRef.current = null;
+      lastTouchRef.current = null;
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const initDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const initMid = { x: (t0.clientX + t1.clientX) / 2, y: (t0.clientY + t1.clientY) / 2 };
+      twoFingerRef.current = {
+        initDist: Math.max(1, initDist),
+        initMid,
+        initViewport: { ...transformRef.current },
+        lastMidY: initMid.y,
+        startTime: Date.now(),
+        moved: false,
+        isPinching: false,
+      };
+      return;
+    }
+
+    if (e.touches.length > 2) return;
+    if (mode === 'view') return;
+
     const t = e.touches[0];
     if (!t) return;
-    twoFingerYRef.current = null;
+    twoFingerRef.current = null;
     touchStartRef.current = { x: t.clientX, y: t.clientY, time: Date.now(), moved: false };
     lastTouchRef.current = { x: t.clientX, y: t.clientY };
 
@@ -221,25 +625,68 @@ export function MobileRemoteSession({
       if (touchStartRef.current && !touchStartRef.current.moved) {
         const pt = cursorRef.current;
         sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'right' });
-        touchStartRef.current.moved = true; // prevent left click on touchend
+        touchStartRef.current.moved = true;
+        safeHaptic(ImpactStyle.Medium);
         onToast('已触发右键菜单');
       }
     }, 480);
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (mode === 'view') return;
+    // Two-finger gesture handling (allowed even in view mode for zoom/pan)
+    if (e.touches.length === 2 && twoFingerRef.current) {
+      const tf = twoFingerRef.current;
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const mid = { x: (t0.clientX + t1.clientX) / 2, y: (t0.clientY + t1.clientY) / 2 };
 
-    // Two-finger vertical scroll -> PC mouse wheel
-    if (e.touches.length === 2 && twoFingerYRef.current !== null) {
-      const avgY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-      const dy = avgY - twoFingerYRef.current;
-      if (Math.abs(dy) >= 6) {
-        twoFingerYRef.current = avgY;
-        sendCmd({ type: 'wheel', deltaY: Math.round(dy * 4) });
+      if (!tf.isPinching && Math.abs(dist - tf.initDist) > 8) {
+        tf.isPinching = true;
+        tf.moved = true;
+      }
+
+      if (tf.isPinching) {
+        const stage = stageRef.current;
+        const stageRect = stage?.getBoundingClientRect();
+        const cx = stageRect ? stageRect.left + stageRect.width / 2 : window.innerWidth / 2;
+        const cy = stageRect ? stageRect.top + stageRect.height / 2 : window.innerHeight / 2;
+
+        const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, tf.initViewport.scale * (dist / tf.initDist)));
+        const ratio = nextScale / tf.initViewport.scale;
+        const ox = tf.initMid.x - cx;
+        const oy = tf.initMid.y - cy;
+        const rawTx = mid.x - cx - (ox - tf.initViewport.tx) * ratio;
+        const rawTy = mid.y - cy - (oy - tf.initViewport.ty) * ratio;
+
+        applyViewport(clampViewport(nextScale, rawTx, rawTy));
+        return;
+      }
+
+      // Parallel two-finger drag
+      const dragDist = Math.hypot(mid.x - tf.initMid.x, mid.y - tf.initMid.y);
+      if (dragDist > 8) {
+        tf.moved = true;
+      }
+
+      if (transformRef.current.scale > 1.05) {
+        // Pan zoomed viewport
+        const rawTx = tf.initViewport.tx + (mid.x - tf.initMid.x);
+        const rawTy = tf.initViewport.ty + (mid.y - tf.initMid.y);
+        applyViewport(clampViewport(tf.initViewport.scale, rawTx, rawTy));
+      } else if (mode !== 'view') {
+        // PC mouse wheel scroll when at 1x scale
+        const dy = mid.y - tf.lastMidY;
+        if (Math.abs(dy) >= 6) {
+          tf.lastMidY = mid.y;
+          sendCmd({ type: 'wheel', deltaY: Math.round(dy * 4) });
+        }
       }
       return;
     }
+
+    if (mode === 'view') return;
+    if (twoFingerRef.current) return;
 
     const t = e.touches[0];
     if (!t) return;
@@ -259,12 +706,19 @@ export function MobileRemoteSession({
       const rect = (stageRef.current || imgRef.current)?.getBoundingClientRect();
       const w = Math.max(240, rect?.width || 390);
       const h = Math.max(240, rect?.height || 600);
-      const dx = (t.clientX - lastTouchRef.current.x) / (w * 0.72);
-      const dy = (t.clientY - lastTouchRef.current.y) / (h * 0.72);
+      const dxPx = t.clientX - lastTouchRef.current.x;
+      const dyPx = t.clientY - lastTouchRef.current.y;
+      // Slight pointer acceleration curve + inverse zoom damping for precision when zoomed in
+      const speed = Math.hypot(dxPx, dyPx);
+      const accel = 1 + Math.min(0.85, speed / 28);
+      const zoomDamp = Math.max(1, transformRef.current.scale * 0.85);
+      const dx = (dxPx * accel) / (w * 0.72 * zoomDamp);
+      const dy = (dyPx * accel) / (h * 0.72 * zoomDamp);
       nextPt = {
         x: Math.max(0, Math.min(1, cursorRef.current.x + dx)),
         y: Math.max(0, Math.min(1, cursorRef.current.y + dy)),
       };
+      maybeEdgeAutoPan(nextPt);
     }
 
     lastTouchRef.current = { x: t.clientX, y: t.clientY };
@@ -272,136 +726,657 @@ export function MobileRemoteSession({
     setCursor(nextPt);
 
     const now = Date.now();
-    if (now - lastMoveSentRef.current >= 28) {
+    if (now - lastMoveSentRef.current >= 24) {
       lastMoveSentRef.current = now;
       sendCmd({ type: 'move', x: nextPt.x, y: nextPt.y });
     }
   };
 
-  const handleTouchEnd = () => {
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     clearLongPress();
-    twoFingerYRef.current = null;
-    if (mode === 'view') return;
+
+    // Two-finger release
+    if (twoFingerRef.current) {
+      if (e.touches.length === 0) {
+        const tf = twoFingerRef.current;
+        twoFingerRef.current = null;
+        if (!tf.moved && Date.now() - tf.startTime < 260 && mode !== 'view') {
+          const pt = cursorRef.current;
+          sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'right' });
+          safeHaptic(ImpactStyle.Light);
+        }
+      }
+      return;
+    }
+
+    if (mode === 'view') {
+      touchStartRef.current = null;
+      lastTouchRef.current = null;
+      return;
+    }
+
     const start = touchStartRef.current;
     touchStartRef.current = null;
     lastTouchRef.current = null;
 
-    if (start && !start.moved && Date.now() - start.time < 320) {
+    if (start && !start.moved && Date.now() - start.time < 300) {
       const now = Date.now();
-      const isDouble = now - lastTapTimeRef.current < 280;
-      lastTapTimeRef.current = now;
-      const pt = cursorRef.current;
-      sendCmd({ type: 'click', x: pt.x, y: pt.y, button: isDouble ? 'double' : 'left' });
+      const pt = { ...cursorRef.current };
+      if (singleTapTimerRef.current !== null && now - lastTapAtRef.current < 220) {
+        // Second tap within 220ms -> cancel pending single click and emit ONE clean double-click
+        window.clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+        lastTapAtRef.current = 0;
+        sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'double' });
+      } else {
+        lastTapAtRef.current = now;
+        singleTapTimerRef.current = window.setTimeout(() => {
+          singleTapTimerRef.current = null;
+          sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'left' });
+        }, 220);
+      }
     }
   };
 
+  const handleTouchCancel = () => {
+    clearAllGestureTimers();
+    touchStartRef.current = null;
+    lastTouchRef.current = null;
+    twoFingerRef.current = null;
+  };
+
+  // Actions
   const triggerClick = (button: 'left' | 'right' | 'double') => {
     if (mode === 'view') return onToast('当前为仅查看模式');
     const pt = cursorRef.current;
     sendCmd({ type: 'click', x: pt.x, y: pt.y, button });
+    safeHaptic(ImpactStyle.Light);
   };
 
   const triggerHotkey = (key: string) => {
     if (mode === 'view') return onToast('当前为仅查看模式');
     sendCmd({ type: 'hotkey', key });
+    safeHaptic(ImpactStyle.Light);
     onToast(`已发送 ${key}`);
+  };
+
+  const triggerWheel = (deltaY: number) => {
+    if (mode === 'view') return onToast('当前为仅查看模式');
+    sendCmd({ type: 'wheel', deltaY });
+    safeHaptic(ImpactStyle.Light);
   };
 
   const handleSendText = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!kbdText) return;
+    if (mode === 'view' || !kbdText) return;
     sendCmd({ type: 'text', text: kbdText });
     setKbdText('');
     onToast('文本已输入至远程主机');
   };
 
+  const cycleZoom = () => {
+    const curScale = transformRef.current.scale;
+    const nextScale =
+      ZOOM_STEPS.find((s) => s > curScale + 0.08) ?? ZOOM_STEPS[0];
+    const next = clampViewport(nextScale, nextScale <= 1.02 ? 0 : transformRef.current.tx, nextScale <= 1.02 ? 0 : transformRef.current.ty);
+    applyViewport(next);
+    safeHaptic(ImpactStyle.Light);
+    onToast(nextScale <= 1.02 ? '画面已适应屏幕 (1.0x)' : `已缩放至 ${nextScale.toFixed(1)}x`);
+  };
+
+  const toggleOrientation = async () => {
+    safeHaptic(ImpactStyle.Light);
+    const target: 'landscape' | 'portrait' = isLandscape ? 'portrait' : 'landscape';
+    try {
+      await ScreenOrientation.lock({ orientation: target });
+      setIsLandscape(target === 'landscape');
+      return;
+    } catch {
+      // Fallback to Web Screen Orientation API
+      try {
+        const ori = screen.orientation as unknown as { lock?: (t: string) => Promise<void> };
+        if (ori?.lock) {
+          await ori.lock(target);
+          setIsLandscape(target === 'landscape');
+          return;
+        }
+      } catch {
+        // ignore
+      }
+      onToast('请关闭手机系统旋转锁定并横置手机');
+    }
+  };
+
+  const handleSelectQuality = async (q: DisplayQuality) => {
+    if (q === quality || switchingQualityRef.current) return;
+    safeHaptic(ImpactStyle.Light);
+    if (onReconnect && (connState === 'streaming' || connState === 'connecting')) {
+      switchingQualityRef.current = true;
+      try {
+        const freshTicket = await onReconnect();
+        if (!freshTicket) {
+          onToast('切换画质失败，请重试');
+          return;
+        }
+        setActiveTicket(freshTicket);
+        setQuality(q);
+        onChangeQuality?.(q);
+      } catch {
+        onToast('切换画质失败，请重试');
+        return;
+      } finally {
+        switchingQualityRef.current = false;
+      }
+    } else {
+      setQuality(q);
+      onChangeQuality?.(q);
+    }
+    const label = q === 'auto' ? '自动' : q === 'best' ? '高清' : '流畅';
+    onToast(`画质已切换为「${label}」`);
+  };
+
+  const handleToggleKeyboard = () => {
+    if (mode === 'view') {
+      onToast('当前为仅查看模式，无法输入');
+      return;
+    }
+    setShowKeyboard((prev) => {
+      const next = !prev;
+      if (next) {
+        setPanelOpen(false);
+        window.setTimeout(() => kbdInputRef.current?.focus(), 60);
+      }
+      return next;
+    });
+  };
+
+  // Draggable FAB handlers (auto-snap to left/right edge + localStorage persistence)
+  const getFabRestCoords = () => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+    const x = fabPos.side === 'left' ? FAB_MARGIN : vw - FAB_SIZE - FAB_MARGIN;
+    const y = Math.max(48, Math.min(vh - FAB_SIZE - 48, Math.round(vh * fabPos.yRatio - FAB_SIZE / 2)));
+    return { x, y };
+  };
+
+  const handleFabTouchStart = (e: React.TouchEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    resetFabIdleTimer();
+    const t = e.touches[0];
+    if (!t) return;
+    const rest = getFabRestCoords();
+    fabDragRef.current = {
+      startX: t.clientX,
+      startY: t.clientY,
+      origX: rest.x,
+      origY: rest.y,
+      curX: rest.x,
+      curY: rest.y,
+      dragging: false,
+    };
+  };
+
+  const handleFabTouchMove = (e: React.TouchEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    const drag = fabDragRef.current;
+    const t = e.touches[0];
+    if (!drag || !t) return;
+    const dx = t.clientX - drag.startX;
+    const dy = t.clientY - drag.startY;
+    if (!drag.dragging && Math.hypot(dx, dy) > 8) {
+      drag.dragging = true;
+    }
+    if (drag.dragging) {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const nextX = Math.max(FAB_MARGIN, Math.min(vw - FAB_SIZE - FAB_MARGIN, drag.origX + dx));
+      const nextY = Math.max(36, Math.min(vh - FAB_SIZE - 36, drag.origY + dy));
+      drag.curX = nextX;
+      drag.curY = nextY;
+      setFabDragXY({ x: nextX, y: nextY });
+    }
+  };
+
+  const handleFabTouchEnd = (e: React.TouchEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    fabTouchHandledAtRef.current = Date.now();
+    const drag = fabDragRef.current;
+    fabDragRef.current = null;
+    if (drag?.dragging) {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const centerX = drag.curX + FAB_SIZE / 2;
+      const nextSide: 'left' | 'right' = centerX < vw / 2 ? 'left' : 'right';
+      const nextYRatio = Math.max(0.12, Math.min(0.88, (drag.curY + FAB_SIZE / 2) / Math.max(1, vh)));
+      const snapped: FabPos = { side: nextSide, yRatio: nextYRatio };
+      setFabPos(snapped);
+      saveFabPos(snapped);
+      setFabDragXY(null);
+      safeHaptic(ImpactStyle.Light);
+    } else {
+      setFabDragXY(null);
+      setPanelOpen((v) => !v);
+      setConfirmDisconnect(false);
+      safeHaptic(ImpactStyle.Light);
+    }
+    resetFabIdleTimer();
+  };
+
+  const handleFabTouchCancel = (e: React.TouchEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    fabDragRef.current = null;
+    setFabDragXY(null);
+    resetFabIdleTimer();
+  };
+
+  const fabStyle: React.CSSProperties = fabDragXY
+    ? { left: `${fabDragXY.x}px`, top: `${fabDragXY.y}px` }
+    : {
+        top: `clamp(48px, calc(${(fabPos.yRatio * 100).toFixed(1)}vh - ${FAB_SIZE / 2}px), calc(100vh - ${FAB_SIZE + 48}px))`,
+        ...(fabPos.side === 'left'
+          ? { left: `calc(env(safe-area-inset-left, 0px) + ${FAB_MARGIN}px)` }
+          : { right: `calc(env(safe-area-inset-right, 0px) + ${FAB_MARGIN}px)` }),
+      };
+
+  const isZoomed = viewport.scale > 1.02;
+
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#050811] text-white select-none">
-      {/* Top Session Bar */}
-      <header className="safe-top flex shrink-0 items-center justify-between border-b border-white/10 bg-[#0C1222]/95 px-3.5 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              connState === 'streaming'
-                ? 'bg-emerald-400'
-                : connState === 'connecting'
-                ? 'animate-pulse bg-amber-400'
-                : 'bg-rose-500'
-            }`}
-          />
-          <div className="min-w-0">
-            <div className="truncate text-[13px] font-semibold">{alias}</div>
-            <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-slate-400">
-              <span>{formatDeviceId(remoteId)}</span>
-              <span>·</span>
-              <span>{elapsed}</span>
-              {connState === 'streaming' && (
-                <>
-                  <span>·</span>
-                  <span className="text-emerald-400">{fps} FPS</span>
-                  {latencyMs !== null && <span className="text-sky-400">{latencyMs}ms</span>}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              const next = touchMode === 'touchpad' ? 'direct' : 'touchpad';
-              setTouchMode(next);
-              onToast(next === 'direct' ? '已切换：直接点击模式' : '已切换：触控板指针模式');
-            }}
-            className="flex items-center gap-1 rounded-xl border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-sky-300 active:bg-white/15"
-          >
-            {touchMode === 'touchpad' ? <Touchpad className="h-3.5 w-3.5" /> : <Pointer className="h-3.5 w-3.5" />}
-            <span>{touchMode === 'touchpad' ? '触控板' : '直点'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onDisconnect}
-            className="flex items-center gap-1 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white active:scale-95"
-          >
-            <PhoneOff className="h-3.5 w-3.5" />
-            断开
-          </button>
-        </div>
-      </header>
-
-      {/* Live Remote Desktop Stage */}
+    <div className="fixed inset-0 z-50 overflow-hidden bg-black text-white select-none touch-none">
+      {/* 100% Fullscreen Interactive Stage */}
       <div
         ref={stageRef}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
-        className="relative flex flex-1 items-center justify-center overflow-hidden bg-black touch-none"
+        onTouchCancel={handleTouchCancel}
+        className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black touch-none"
       >
-        {frameUrl ? (
-          <div className="relative flex max-h-full max-w-full items-center justify-center">
+        {frameUrl && (
+          <div
+            style={{
+              transform: `translate3d(${viewport.tx}px, ${viewport.ty}px, 0) scale(${viewport.scale})`,
+              transformOrigin: 'center center',
+            }}
+            className="relative flex max-h-full max-w-full items-center justify-center will-change-transform"
+          >
             <img
               ref={imgRef}
               src={frameUrl}
+              onLoad={handleImgLoad}
               alt="远程桌面实时画面"
               draggable={false}
-              className="max-h-full max-w-full object-contain pointer-events-none"
+              className="pointer-events-none max-h-dvh max-w-screen object-contain"
             />
             {mode !== 'view' && (
               <div
                 style={{
                   left: `${cursor.x * 100}%`,
                   top: `${cursor.y * 100}%`,
+                  transform: `translate(-50%, -50%) scale(${1 / viewport.scale})`,
                 }}
-                className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+                className="pointer-events-none absolute"
               >
-                <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.8)]" />
+                <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.85)]" />
                 <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
               </div>
             )}
           </div>
-        ) : (
-          <div className="mx-6 max-w-xs rounded-3xl border border-white/10 bg-[#0E1629]/90 p-6 text-center">
+        )}
+      </div>
+
+      {/* Minimal Top-Left Status Pill (<=24px, pointer-events-none, auto-fades after 4s streaming) */}
+      <div
+        style={{
+          top: 'calc(env(safe-area-inset-top, 0px) + 8px)',
+          left: 'calc(env(safe-area-inset-left, 0px) + 10px)',
+        }}
+        className={`pointer-events-none fixed z-20 flex h-6 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-2.5 text-[10.5px] font-medium backdrop-blur-md transition-opacity duration-500 ${
+          pillFaded && !panelOpen ? 'opacity-20' : 'opacity-100'
+        }`}
+      >
+        <span
+          className={`h-2 w-2 rounded-full ${
+            connState === 'streaming'
+              ? 'bg-emerald-400'
+              : connState === 'connecting'
+              ? 'animate-pulse bg-amber-400'
+              : 'bg-rose-500'
+          }`}
+        />
+        <span className="font-mono text-emerald-300">{fps} FPS</span>
+        {latencyMs !== null && <span className="font-mono text-sky-300">{latencyMs}ms</span>}
+        {isZoomed && (
+          <span className="font-mono text-amber-300">{viewport.scale.toFixed(1)}x</span>
+        )}
+      </div>
+
+      {/* Virtual Scroll Micro-Buttons when Zoomed In (2-finger drag pans when scale > 1.05) */}
+      {isZoomed && !panelOpen && !showKeyboard && mode !== 'view' && (
+        <div
+          style={{
+            bottom: 'calc(env(safe-area-inset-bottom, 0px) + 20px)',
+            ...(fabPos.side === 'left'
+              ? { left: 'calc(env(safe-area-inset-left, 0px) + 12px)' }
+              : { right: 'calc(env(safe-area-inset-right, 0px) + 12px)' }),
+          }}
+          className="fixed z-20 flex flex-col gap-1.5 rounded-2xl border border-white/15 bg-slate-950/70 p-1 backdrop-blur-md"
+        >
+          <button
+            type="button"
+            aria-label="向上滚动"
+            onClick={() => triggerWheel(160)}
+            className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/10 text-white active:bg-blue-600"
+          >
+            <ChevronUp className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="向下滚动"
+            onClick={() => triggerWheel(-160)}
+            className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/10 text-white active:bg-blue-600"
+          >
+            <ChevronDown className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Draggable Edge-Snapping FAB (44x44px) - hidden while keyboard or control panel is open */}
+      {!showKeyboard && !panelOpen && (
+        <button
+          type="button"
+          aria-label="打开远控菜单"
+          style={fabStyle}
+          onTouchStart={handleFabTouchStart}
+          onTouchMove={handleFabTouchMove}
+          onTouchEnd={handleFabTouchEnd}
+          onTouchCancel={handleFabTouchCancel}
+          onClick={() => {
+            // Desktop mouse / accessibility click fallback (ignore synthetic click right after touch)
+            if (Date.now() - fabTouchHandledAtRef.current < 450) return;
+            setPanelOpen((v) => !v);
+            setConfirmDisconnect(false);
+            resetFabIdleTimer();
+          }}
+          className={`fixed z-40 flex h-[44px] w-[44px] items-center justify-center rounded-full border border-white/25 bg-slate-900/80 text-white shadow-[0_6px_24px_rgba(0,0,0,0.6)] backdrop-blur-xl transition-opacity duration-300 active:scale-95 ${
+            fabFaded ? 'opacity-40' : 'opacity-100'
+          }`}
+        >
+          <SlidersHorizontal className="h-5 w-5" />
+          {isZoomed && (
+            <span className="pointer-events-none absolute -top-1.5 -right-1 rounded-full bg-blue-600 px-1.5 py-0.5 font-mono text-[9px] font-bold leading-none text-white shadow">
+              {viewport.scale.toFixed(1)}x
+            </span>
+          )}
+        </button>
+      )}
+
+      {/* Floating Control Drawer / Compact Bar (only when panelOpen) */}
+      {panelOpen && (
+        <div
+          onTouchStart={(e) => e.stopPropagation()}
+          style={{
+            paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 10px)',
+            paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 12px)',
+            paddingRight: 'calc(env(safe-area-inset-right, 0px) + 12px)',
+          }}
+          className={`fixed inset-x-0 bottom-0 z-30 border-t border-white/15 bg-[#0B1120]/90 pt-2.5 backdrop-blur-xl ${
+            isLandscape ? 'mx-auto max-w-3xl rounded-t-2xl border-x' : 'rounded-t-3xl'
+          }`}
+        >
+          {/* Top Info Bar (only visible when panel is expanded) */}
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  connState === 'streaming'
+                    ? 'bg-emerald-400'
+                    : connState === 'connecting'
+                    ? 'animate-pulse bg-amber-400'
+                    : 'bg-rose-500'
+                }`}
+              />
+              <span className="truncate text-xs font-semibold text-white">{alias}</span>
+              <span className="font-mono text-[10.5px] text-slate-300">{formatDeviceId(remoteId)}</span>
+              <span className="font-mono text-[10.5px] text-slate-400">{elapsed}</span>
+              <span className="font-mono text-[10.5px] text-emerald-400">{fps} FPS</span>
+              {latencyMs !== null && (
+                <span className="font-mono text-[10.5px] text-sky-400">{latencyMs}ms</span>
+              )}
+            </div>
+
+            {/* Quality Switcher + Explicit Panel Close Button */}
+            <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 rounded-xl bg-white/5 p-0.5">
+                <Sparkles className="ml-1.5 h-3 w-3 text-sky-400" />
+                {(
+                  [
+                    { key: 'auto', label: '自动' },
+                    { key: 'best', label: '高清' },
+                    { key: 'speed', label: '流畅' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => handleSelectQuality(item.key)}
+                    className={`rounded-lg px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                      quality === item.key
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                aria-label="收起远控菜单"
+                onClick={() => {
+                  setPanelOpen(false);
+                  setConfirmDisconnect(false);
+                }}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-slate-200 active:bg-white/20"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Row 1: Core Action Bar */}
+          <div
+            className={`no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-2 ${
+              isLandscape ? 'justify-between' : ''
+            }`}
+          >
+            <button
+              type="button"
+              disabled={mode === 'view'}
+              onClick={handleToggleKeyboard}
+              className={`flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium disabled:opacity-40 ${
+                showKeyboard
+                  ? 'border-blue-500 bg-blue-600 text-white'
+                  : 'border-white/15 bg-white/10 text-white active:bg-blue-600'
+              }`}
+            >
+              <Keyboard className="h-3.5 w-3.5" />
+              <span>键盘</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = touchMode === 'touchpad' ? 'direct' : 'touchpad';
+                setTouchMode(next);
+                safeHaptic(ImpactStyle.Light);
+                onToast(next === 'direct' ? '已切换：直接点击模式' : '已切换：触控板指针模式');
+              }}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-xs font-medium text-sky-300 active:bg-white/20"
+            >
+              {touchMode === 'touchpad' ? <Touchpad className="h-3.5 w-3.5" /> : <Pointer className="h-3.5 w-3.5" />}
+              <span>{touchMode === 'touchpad' ? '触控板' : '直点'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleOrientation}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-xs font-medium text-white active:bg-white/20"
+            >
+              <RotateCw className="h-3.5 w-3.5 text-sky-300" />
+              <span>{isLandscape ? '切竖屏' : '切横屏'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={cycleZoom}
+              className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 text-xs font-medium text-white active:bg-white/20"
+            >
+              <ZoomIn className="h-3.5 w-3.5 text-amber-300" />
+              <span>{isZoomed ? `${viewport.scale.toFixed(1)}x` : '放大'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={mode === 'view'}
+              onClick={() => triggerClick('left')}
+              className="flex h-9 shrink-0 items-center gap-1 rounded-xl border border-white/15 bg-white/10 px-2.5 text-xs font-medium text-white active:bg-blue-600 disabled:opacity-40"
+            >
+              <MousePointerClick className="h-3.5 w-3.5 text-sky-300" />
+              <span>左键</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={mode === 'view'}
+              onClick={() => triggerClick('right')}
+              className="flex h-9 shrink-0 items-center rounded-xl border border-white/15 bg-white/10 px-2.5 text-xs font-medium text-white active:bg-blue-600 disabled:opacity-40"
+            >
+              右键
+            </button>
+
+            {isZoomed && mode !== 'view' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => triggerWheel(160)}
+                  className="flex h-9 shrink-0 items-center gap-0.5 rounded-xl border border-white/15 bg-white/10 px-2.5 text-xs font-medium text-white active:bg-blue-600"
+                >
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  <span>上滚</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerWheel(-160)}
+                  className="flex h-9 shrink-0 items-center gap-0.5 rounded-xl border border-white/15 bg-white/10 px-2.5 text-xs font-medium text-white active:bg-blue-600"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  <span>下滚</span>
+                </button>
+              </>
+            )}
+
+            {/* Separated Disconnect Zone with anti-misclick confirmation */}
+            <div className="ml-auto flex shrink-0 items-center pl-1.5">
+              {confirmDisconnect ? (
+                <button
+                  type="button"
+                  onClick={onDisconnect}
+                  className="flex h-9 items-center gap-1 rounded-xl bg-rose-600 px-3 text-xs font-bold text-white shadow active:scale-95"
+                >
+                  <PhoneOff className="h-3.5 w-3.5" />
+                  <span>确认断开</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDisconnect(true);
+                    safeHaptic(ImpactStyle.Light);
+                  }}
+                  className="flex h-9 items-center gap-1 rounded-xl border border-rose-500/40 bg-rose-600/20 px-3 text-xs font-semibold text-rose-300 active:bg-rose-600 active:text-white"
+                >
+                  <PhoneOff className="h-3.5 w-3.5" />
+                  <span>断开</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Row 2: Horizontally Scrollable PC Hotkeys */}
+          <div className="no-scrollbar flex gap-1.5 overflow-x-auto pt-0.5">
+            {HOTKEYS.map((key) => (
+              <button
+                key={key}
+                type="button"
+                disabled={mode === 'view'}
+                onClick={() => triggerHotkey(key)}
+                className="shrink-0 rounded-lg border border-white/15 bg-white/8 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 active:bg-blue-600 disabled:opacity-40"
+              >
+                {key}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Keyboard Input Bar (sticks cleanly above soft keyboard via visualViewport) */}
+      {showKeyboard && mode !== 'view' && (
+        <div
+          onTouchStart={(e) => e.stopPropagation()}
+          style={{
+            bottom: kbdBottomOffset > 0 ? `${kbdBottomOffset}px` : 'env(safe-area-inset-bottom, 0px)',
+            paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 10px)',
+            paddingRight: 'calc(env(safe-area-inset-right, 0px) + 10px)',
+          }}
+          className="fixed inset-x-0 z-40 border-t border-white/15 bg-[#0C1324]/95 py-2 backdrop-blur-xl"
+        >
+          <div className="no-scrollbar mb-1.5 flex items-center gap-1.5 overflow-x-auto">
+            {KBD_QUICK_KEYS.map((key) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => triggerHotkey(key)}
+                className="shrink-0 rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-slate-100 active:bg-blue-600"
+              >
+                {key}
+              </button>
+            ))}
+          </div>
+          <form onSubmit={handleSendText} className="flex items-center gap-2">
+            <input
+              ref={kbdInputRef}
+              autoFocus
+              value={kbdText}
+              onChange={(e) => setKbdText(e.target.value)}
+              placeholder="输入中英文文本，点击发送直达电脑焦点..."
+              className="h-10 flex-1 rounded-xl border border-white/20 bg-[#060A14] px-3 text-sm text-white placeholder:text-slate-400 focus:border-sky-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="flex h-10 items-center gap-1 rounded-xl bg-blue-600 px-3.5 text-xs font-semibold text-white active:scale-95"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>发送</span>
+            </button>
+            <button
+              type="button"
+              aria-label="关闭键盘"
+              onClick={() => setShowKeyboard(false)}
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/15 bg-white/10 text-slate-200 active:bg-white/20"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Independent Connecting / Error / Ended Overlay (never hidden behind last stale frame) */}
+      {connState !== 'streaming' && (
+        <div
+          onTouchStart={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-6 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-xs rounded-3xl border border-white/15 bg-[#0E1629]/95 p-6 text-center shadow-2xl">
             {connState === 'error' || connState === 'ended' ? (
               <AlertTriangle className="mx-auto h-10 w-10 text-amber-400" />
             ) : (
@@ -414,104 +1389,30 @@ export function MobileRemoteSession({
                 ? '暂时无法连接电脑画面'
                 : '远程会话已结束'}
             </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-400">{statusMsg}</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-300">{statusMsg}</p>
             {(connState === 'error' || connState === 'ended') && (
               <div className="mt-4 flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setRetrySeq((n) => n + 1)}
-                  className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 text-xs font-semibold text-white"
+                  disabled={reconnecting}
+                  onClick={handleReconnect}
+                  className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-blue-600 text-xs font-semibold text-white active:scale-95 disabled:opacity-60"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  重新连接
+                  <RefreshCw className={`h-3.5 w-3.5 ${reconnecting ? 'animate-spin' : ''}`} />
+                  <span>{reconnecting ? '重连中...' : '重新连接'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={onDisconnect}
-                  className="h-10 flex-1 rounded-xl border border-white/15 text-xs font-semibold text-slate-300"
+                  className="h-10 flex-1 rounded-xl border border-white/20 bg-white/5 text-xs font-semibold text-slate-200 active:bg-white/15"
                 >
                   返回列表
                 </button>
               </div>
             )}
           </div>
-        )}
-      </div>
-
-      {/* Text Input Bar */}
-      {showKeyboard && (
-        <form
-          onSubmit={handleSendText}
-          className="flex shrink-0 items-center gap-2 border-t border-white/10 bg-[#0F172A] px-3 py-2"
-        >
-          <input
-            autoFocus
-            value={kbdText}
-            onChange={(e) => setKbdText(e.target.value)}
-            placeholder="输入中英文文本，点击发送直达电脑焦点..."
-            className="h-10 flex-1 rounded-xl border border-white/15 bg-[#070B14] px-3 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
-          />
-          <button
-            type="submit"
-            className="h-10 rounded-xl bg-[#2563EB] px-4 text-xs font-semibold text-white"
-          >
-            发送
-          </button>
-        </form>
+        </div>
       )}
-
-      {/* Bottom Control Dock */}
-      <footer className="safe-bottom shrink-0 border-t border-white/10 bg-[#0C1222]/95 px-2.5 pt-2 pb-2.5">
-        <div className="mb-2 flex gap-1.5 overflow-x-auto pb-0.5">
-          {['Esc', 'Win', 'Enter', 'Backspace', 'Ctrl+C', 'Ctrl+V', 'Alt+Tab', 'Win+D'].map((key) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => triggerHotkey(key)}
-              className="shrink-0 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 active:bg-blue-600"
-            >
-              {key}
-            </button>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-4 gap-1.5">
-          <button
-            type="button"
-            onClick={() => triggerClick('left')}
-            className="flex h-10 items-center justify-center gap-1 rounded-xl border border-white/10 bg-white/5 text-xs font-medium text-slate-100 active:bg-blue-600"
-          >
-            <MousePointerClick className="h-3.5 w-3.5 text-sky-400" />
-            左键
-          </button>
-          <button
-            type="button"
-            onClick={() => triggerClick('double')}
-            className="flex h-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-xs font-medium text-slate-100 active:bg-blue-600"
-          >
-            双击
-          </button>
-          <button
-            type="button"
-            onClick={() => triggerClick('right')}
-            className="flex h-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-xs font-medium text-slate-100 active:bg-blue-600"
-          >
-            右键
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowKeyboard((v) => !v)}
-            className={`flex h-10 items-center justify-center gap-1 rounded-xl border text-xs font-medium ${
-              showKeyboard
-                ? 'border-blue-500 bg-blue-600 text-white'
-                : 'border-white/10 bg-white/5 text-slate-100'
-            }`}
-          >
-            <Keyboard className="h-3.5 w-3.5" />
-            键盘
-          </button>
-        </div>
-      </footer>
     </div>
   );
 }

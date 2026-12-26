@@ -97,7 +97,7 @@ export interface AppPreferences {
   startFullscreen: boolean;
   fpsLimit: 30 | 60 | 120;
   codecPreference: 'vp9' | 'av1' | 'h264';
-  proxyMode: 'none' | 'system' | 'socks5';
+  proxyMode: 'none' | 'socks5';
   proxyAddress: string;
   removeRemoteWallpaper: boolean;
   showRemoteCursor: boolean;
@@ -127,7 +127,7 @@ declare global {
       copy: (text: string) => Promise<boolean>;
       bootstrap: () => Promise<BootstrapData>;
       readyCheck: () => Promise<{ ready: boolean }>;
-      refreshPassword: () => Promise<{ tempPassword: string; error?: string }>;
+      refreshPassword: () => Promise<{ ok?: boolean; tempPassword: string; error?: string }>;
       setQuickAccess: (
         enabled: boolean,
         fixedPassword: string
@@ -209,7 +209,7 @@ declare global {
         groupId?: number | null;
         groupName?: string;
       }) => Promise<{ ok: boolean; unauthorized?: boolean; affected?: number; message: string }>;
-      deleteDevice: (id: number | string) => Promise<{ ok: boolean; unauthorized?: boolean }>;
+      deleteDevice: (id: number | string) => Promise<{ ok: boolean; unauthorized?: boolean; message?: string }>;
       addGroup: (name: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       renameGroup: (id: number, name: string, oldName?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
       deleteGroup: (id: number, name?: string) => Promise<{ ok: boolean; unauthorized?: boolean; message: string }>;
@@ -243,6 +243,7 @@ declare global {
       hudDisconnect: () => Promise<boolean>;
       onHudState?: (cb: (state: ActiveRemoteHudState) => void) => () => void;
       onPasswordRotated?: (cb: (nextPwd: string) => void) => () => void;
+      onAppToast?: (cb: (msg: string) => void) => () => void;
     };
   }
 }

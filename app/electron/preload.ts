@@ -68,6 +68,11 @@ const api = {
     ipcRenderer.on('engine:password-rotated', listener);
     return () => ipcRenderer.removeListener('engine:password-rotated', listener);
   },
+  onAppToast: (cb: (msg: string) => void) => {
+    const listener = (_e: unknown, msg: string) => cb(msg);
+    ipcRenderer.on('app:toast', listener);
+    return () => ipcRenderer.removeListener('app:toast', listener);
+  },
 };
 
 contextBridge.exposeInMainWorld('jubaodesk', api);

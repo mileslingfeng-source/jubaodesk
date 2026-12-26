@@ -129,14 +129,14 @@ class WebTelemetryClient {
         timestamp: new Date().toISOString(),
         level: raw.level || 'ERROR',
         service: 'jubaodesk-web',
-        version: '1.8.3',
-        git_commit_sha: typeof __BUILD_SHA__ !== 'undefined' ? __BUILD_SHA__ : 'web-1.8.3',
+        version: '1.8.4',
+        git_commit_sha: typeof __BUILD_SHA__ !== 'undefined' ? __BUILD_SHA__ : 'web-1.8.4',
         environment: 'production',
         trace_id: raw.trace_id || randomHex(16),
         span_id: raw.span_id || randomHex(8),
         message: raw.message || '',
         error: raw.error || null,
-        context: { path: location.pathname + location.hash, ...(raw.context as Record<string, unknown>) },
+        context: { path: location.pathname, ...(raw.context as Record<string, unknown>) },
         breadcrumbs: this.breadcrumbs.slice(),
       }) as Record<string, unknown>;
       if (this.queue.length >= 500) this.queue.shift();

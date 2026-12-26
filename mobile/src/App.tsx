@@ -1,7 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Monitor,
-  FolderSync,
   Eye,
   ArrowRight,
   Laptop,
@@ -24,7 +23,11 @@ import {
   Smartphone,
   X,
   CheckCircle2,
+  AlertCircle,
+  Info,
+  ExternalLink,
 } from 'lucide-react';
+import { App as CapApp } from '@capacitor/app';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import logoImg from './assets/logo.png';
@@ -81,19 +84,35 @@ function loadRecents(): RecentItem[] {
   }
 }
 
+type ToastType = 'success' | 'error' | 'info';
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>('remote');
   const [prefs, setPrefs] = useState<MobilePrefs>(loadPrefs);
   const [recents, setRecents] = useState<RecentItem[]>(loadRecents);
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState<{ msg: string; type: ToastType } | null>(null);
 
   // Auth & Cloud data
   const [user, setUser] = useState<AuthUser | null>(null);
   const [showAuth, setShowAuth] = useState(false);
   const [devices, setDevices] = useState<ManagedDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState('');
   const [sessions, setSessions] = useState<ActiveSessionRow[]>([]);
   const [reports, setReports] = useState<ConnectionReportRow[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const authEpochRef = useRef(0);
 
   // Remote connect form
   const [targetId, setTargetId] = useState('');
@@ -105,6 +124,7 @@ export default function App() {
     alias: string;
     mode: ConnectMode;
     sessionTicket: string;
+    passwordHash: string;
   } | null>(null);
 
   // Prompt password modal (for recent items without saved quick password)
@@ -135,17 +155,77 @@ export default function App() {
 
   // Update check state
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<string>('');
+  const [updateInfo, setUpdateInfo] = useState<{ text: string; downloadUrl?: string } | null>(null);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, type: ToastType = 'success') => {
+    setToast({ msg, type });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(''), 2600);
+    const t = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(t);
   }, [toast]);
+
+  const clearSessionState = useCallback(
+    (notifyExpired = false) => {
+      authEpochRef.current += 1;
+      setStoredToken('');
+      setUser(null);
+      setDevices([]);
+      setSessions([]);
+      setReports([]);
+      setDevicesError('');
+      if (notifyExpired) {
+        showToast('登录状态已失效，请重新登录', 'error');
+        setShowAuth(true);
+      }
+    },
+    [showToast]
+  );
+
+  // Android hardware back button handling: dismiss open modals/session instead of exiting immediately
+  const backStateRef = useRef({
+    confirmDelete: false,
+    devModal: false,
+    pwdPrompt: false,
+    showChangePwd: false,
+    showAuth: false,
+    activeRemote: false,
+  });
+  backStateRef.current = {
+    confirmDelete: Boolean(confirmDelete),
+    devModal: Boolean(devModal),
+    pwdPrompt: Boolean(pwdPrompt),
+    showChangePwd,
+    showAuth,
+    activeRemote: Boolean(activeRemote),
+  };
+
+  useEffect(() => {
+    let handle: { remove: () => Promise<void> } | null = null;
+    CapApp.addListener('backButton', () => {
+      const s = backStateRef.current;
+      if (s.confirmDelete) return setConfirmDelete(null);
+      if (s.devModal) return setDevModal(null);
+      if (s.pwdPrompt) return setPwdPrompt(null);
+      if (s.showChangePwd) return setShowChangePwd(false);
+      if (s.showAuth) return setShowAuth(false);
+      if (s.activeRemote) {
+        setActiveRemote(null);
+        showToast('已断开远程会话', 'info');
+        return;
+      }
+      CapApp.minimizeApp().catch(() => {});
+    })
+      .then((h) => {
+        handle = h;
+      })
+      .catch(() => {});
+    return () => {
+      handle?.remove().catch(() => {});
+    };
+  }, [showToast]);
 
   const triggerHaptic = useCallback(async () => {
     if (!prefs.haptics) return;
@@ -197,26 +277,37 @@ export default function App() {
       setDevices([]);
       setSessions([]);
       setReports([]);
+      setDevicesError('');
       return;
     }
+    const epoch = authEpochRef.current;
     setDevicesLoading(true);
     const [meRes, devRes, sessRes, repRes] = await Promise.all([
       apiRequest<{ user?: AuthUser }>('/api/v1/auth/me'),
-      apiRequest<{ devices?: ManagedDevice[] }>('/api/v1/devices'),
+      apiRequest<{ devices?: ManagedDevice[] }>('/api/v1/devices?page=1&pageSize=100'),
       apiRequest<{ sessions?: ActiveSessionRow[] }>('/api/v1/auth/sessions'),
-      apiRequest<{ sessions?: ConnectionReportRow[] }>('/api/v1/sessions/me'),
+      apiRequest<{ sessions?: ConnectionReportRow[] }>('/api/v1/sessions/me?page=1&pageSize=50'),
     ]);
+    if (epoch !== authEpochRef.current) {
+      setDevicesLoading(false);
+      return;
+    }
     setDevicesLoading(false);
 
     if (meRes.ok && meRes.data.user) {
       setUser(meRes.data.user);
     } else if (meRes.status === 401) {
-      setStoredToken('');
-      setUser(null);
+      clearSessionState(false);
       return;
     }
     if (devRes.ok && Array.isArray(devRes.data.devices)) {
       setDevices(devRes.data.devices);
+      setDevicesError('');
+    } else if (devRes.status === 401) {
+      clearSessionState(false);
+      return;
+    } else {
+      setDevicesError(devRes.data.message || '设备列表拉取失败，请检查网络后重试');
     }
     if (sessRes.ok && Array.isArray(sessRes.data.sessions)) {
       setSessions(sessRes.data.sessions);
@@ -224,12 +315,17 @@ export default function App() {
     if (repRes.ok && Array.isArray(repRes.data.sessions)) {
       setReports(repRes.data.sessions);
     }
-  }, []);
+  }, [clearSessionState]);
+
+  const activeRemoteOpenRef = useRef(false);
+  activeRemoteOpenRef.current = Boolean(activeRemote);
 
   useEffect(() => {
     fetchCloudData();
     const timer = window.setInterval(() => {
-      if (getStoredToken()) fetchCloudData();
+      if (getStoredToken() && !activeRemoteOpenRef.current && !document.hidden) {
+        fetchCloudData();
+      }
     }, 20000);
     return () => window.clearInterval(timer);
   }, [fetchCloudData]);
@@ -267,17 +363,17 @@ export default function App() {
         });
 
         if (!verifyRes.ok || verifyRes.data.verified === false) {
-          showToast(verifyRes.data.message || '访问密码不正确，请核对后重试');
+          showToast(verifyRes.data.message || '访问密码不正确，请核对后重试', 'error');
           setConnecting(false);
           return;
         }
         if (verifyRes.data.hostOnline === false) {
-          showToast('目标电脑当前离线或未打开 JubaoDesk 桌面端，无法连接');
+          showToast('目标电脑当前离线或未打开 JubaoDesk 桌面端，无法连接', 'error');
           setConnecting(false);
           return;
         }
         if (!verifyRes.data.sessionTicket) {
-          showToast('目标主机尚未在线同步密码，请确认电脑端已启动 JubaoDesk');
+          showToast('目标主机尚未在线同步密码，请确认电脑端已启动 JubaoDesk', 'error');
           setConnecting(false);
           return;
         }
@@ -310,6 +406,7 @@ export default function App() {
           alias: displayAlias,
           mode: connectMode,
           sessionTicket: verifyRes.data.sessionTicket,
+          passwordHash: pwdHash,
         });
       } finally {
         setConnecting(false);
@@ -320,9 +417,17 @@ export default function App() {
 
   const handleRecentTap = (item: RecentItem) => {
     const matched = devices.find((d) => d.remoteId.replace(/\D/g, '') === item.id);
-    if (matched && !matched.isOnline) {
-      showToast('该设备当前离线，请先在对方电脑打开 JubaoDesk');
-      return;
+    if (matched) {
+      const canConnect = matched.mobileReady ?? matched.isOnline;
+      if (!canConnect) {
+        showToast(
+          matched.isOnline
+            ? '目标电脑尚未启用移动远控通道，请升级或重启对方桌面端'
+            : '该设备当前离线，请先在对方电脑打开 JubaoDesk',
+          'error'
+        );
+        return;
+      }
     }
     if (matched?.quickPassword) {
       initiateConnect(item.id, matched.quickPassword, item.mode, matched.name);
@@ -334,14 +439,15 @@ export default function App() {
 
   const filteredDevices = useMemo(() => {
     const q = devSearch.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, '');
     return devices
       .filter((d) => {
-        if (devFilter === 'online' && !d.isOnline) return false;
+        if (devFilter === 'online' && !(d.mobileReady ?? d.isOnline)) return false;
         if (devFilter === 'quick' && !d.hasQuickAccess) return false;
         if (!q) return true;
         return (
           d.name.toLowerCase().includes(q) ||
-          d.remoteId.includes(q) ||
+          d.remoteId.replace(/\s+/g, '').includes(qCompact) ||
           (d.groupName || '').toLowerCase().includes(q)
         );
       })
@@ -350,10 +456,10 @@ export default function App() {
 
   const handleSaveDevice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!devModal) return;
+    if (!devModal || submitting) return;
     const cleanId = devModal.remoteId.replace(/\D/g, '');
     if (cleanId.length < 6) {
-      showToast('请输入有效的设备 ID');
+      showToast('请输入有效的设备 ID', 'error');
       return;
     }
     const payload = {
@@ -362,103 +468,156 @@ export default function App() {
       groupName: devModal.groupName.trim() || '我的设备',
       quickPassword: devModal.quickPassword.trim(),
     };
-    const res = devModal.editingId
-      ? await apiRequest(`/api/v1/devices/${devModal.editingId}`, { method: 'PUT', body: payload })
-      : await apiRequest('/api/v1/devices', { method: 'POST', body: payload });
+    setSubmitting(true);
+    try {
+      const res = devModal.editingId
+        ? await apiRequest(`/api/v1/devices/${devModal.editingId}`, { method: 'PUT', body: payload })
+        : await apiRequest('/api/v1/devices', { method: 'POST', body: payload });
 
-    if (res.ok) {
-      showToast(devModal.editingId ? '设备信息已更新' : '设备已添加到云端列表');
-      setDevModal(null);
-      fetchCloudData();
-    } else {
-      showToast(res.data.message || '保存失败，请先登录账号');
+      if (res.status === 401) {
+        setDevModal(null);
+        clearSessionState(true);
+        return;
+      }
+      if (res.ok) {
+        showToast(devModal.editingId ? '设备信息已更新' : '设备已添加到云端列表');
+        setDevModal(null);
+        fetchCloudData();
+      } else {
+        showToast(res.data.message || '保存失败，请稍后重试', 'error');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleToggleFavorite = async (d: ManagedDevice) => {
+    if (submitting) return;
     triggerHaptic();
-    const res = await apiRequest(`/api/v1/devices/${d.id}`, {
-      method: 'PUT',
-      body: {
-        name: d.name,
-        groupName: d.groupName,
-        isFavorite: !d.isFavorite,
-      },
-    });
-    if (res.ok) {
-      setDevices((prev) =>
-        prev.map((item) => (item.id === d.id ? { ...item, isFavorite: !d.isFavorite } : item))
-      );
+    setSubmitting(true);
+    try {
+      const res = await apiRequest(`/api/v1/devices/${d.id}`, {
+        method: 'PUT',
+        body: {
+          name: d.name,
+          groupName: d.groupName,
+          isFavorite: !d.isFavorite,
+        },
+      });
+      if (res.status === 401) {
+        clearSessionState(true);
+        return;
+      }
+      if (res.ok) {
+        setDevices((prev) =>
+          prev.map((item) => (item.id === d.id ? { ...item, isFavorite: !d.isFavorite } : item))
+        );
+      } else {
+        showToast(res.data.message || '更新收藏状态失败，请重试', 'error');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleDeleteDevice = async () => {
-    if (!confirmDelete) return;
-    const res = await apiRequest(`/api/v1/devices/${confirmDelete.id}`, { method: 'DELETE' });
-    if (res.ok) {
-      showToast('设备已移除');
-      setConfirmDelete(null);
-      fetchCloudData();
-    } else {
-      showToast(res.data.message || '删除失败');
+    if (!confirmDelete || submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await apiRequest(`/api/v1/devices/${confirmDelete.id}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        setConfirmDelete(null);
+        clearSessionState(true);
+        return;
+      }
+      if (res.ok) {
+        showToast('设备已移除');
+        setConfirmDelete(null);
+        fetchCloudData();
+      } else {
+        showToast(res.data.message || '删除失败', 'error');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (newPwd.length < 6) {
-      showToast('新密码至少需要 6 位');
+      showToast('新密码至少需要 6 位', 'error');
       return;
     }
-    const res = await apiRequest('/api/v1/auth/change-password', {
-      method: 'POST',
-      body: { oldPassword: oldPwd, newPassword: newPwd },
-    });
-    if (res.ok) {
-      showToast('密码已更新');
-      setShowChangePwd(false);
-      setOldPwd('');
-      setNewPwd('');
-    } else {
-      showToast(res.data.message || '原密码不正确或修改失败');
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ token?: string }>('/api/v1/auth/change-password', {
+        method: 'POST',
+        body: { oldPassword: oldPwd, newPassword: newPwd },
+      });
+      if (res.status === 401) {
+        setShowChangePwd(false);
+        clearSessionState(true);
+        return;
+      }
+      if (res.ok) {
+        if (res.data.token) {
+          setStoredToken(res.data.token);
+        }
+        showToast('密码已更新');
+        setShowChangePwd(false);
+        setOldPwd('');
+        setNewPwd('');
+        fetchCloudData();
+      } else {
+        showToast(res.data.message || '原密码不正确或修改失败', 'error');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRevokeSession = async (id: number) => {
-    const res = await apiRequest(`/api/v1/auth/sessions/${id}`, { method: 'DELETE' });
-    if (res.ok) {
-      showToast('已强制该设备下线');
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-    } else {
-      showToast(res.data.message || '操作失败');
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await apiRequest(`/api/v1/auth/sessions/${id}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        clearSessionState(true);
+        return;
+      }
+      if (res.ok) {
+        showToast('已强制该设备下线');
+        setSessions((prev) => prev.filter((s) => s.id !== id));
+      } else {
+        showToast(res.data.message || '操作失败', 'error');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleLogout = async () => {
     await apiRequest('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
-    setStoredToken('');
-    setUser(null);
-    setDevices([]);
-    setSessions([]);
-    setReports([]);
-    showToast('已安全退出登录');
+    clearSessionState(false);
+    showToast('已安全退出登录', 'info');
   };
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
-    const res = await apiRequest<{ latestVersion?: string }>('/api/v1/version', { token: '' });
+    const res = await apiRequest<{ latestVersion?: string; downloadUrl?: string }>('/api/v1/version', { token: '' });
     setCheckingUpdate(false);
     if (res.ok && res.data.latestVersion) {
       const latest = res.data.latestVersion;
-      if (latest === APP_VERSION) {
-        setUpdateInfo(`当前已是最新版本 v${APP_VERSION}`);
-        showToast(`当前已是最新版本 v${APP_VERSION}`);
+      if (compareSemver(latest, APP_VERSION) > 0) {
+        setUpdateInfo({ text: `发现新版本 v${latest}`, downloadUrl: res.data.downloadUrl });
+        showToast(`发现新版本 v${latest}`, 'info');
       } else {
-        setUpdateInfo(`发现新版本 v${latest}`);
-        showToast(`发现新版本 v${latest}，请前往官网获取`);
+        setUpdateInfo({ text: `当前已是最新版本 v${APP_VERSION}` });
+        showToast(`当前已是最新版本 v${APP_VERSION}`);
       }
     } else {
-      showToast('检查更新失败，请稍后重试');
+      showToast('检查更新失败，请稍后重试', 'error');
     }
   };
 
@@ -529,12 +688,11 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Mode Selector */}
-              <div className="mt-3.5 grid grid-cols-3 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#090D16]">
+              {/* Mode Selector (Mobile supports desktop control & view-only) */}
+              <div className="mt-3.5 grid grid-cols-2 gap-1.5 rounded-2xl bg-slate-100 p-1 dark:bg-[#090D16]">
                 {(
                   [
                     { key: 'desktop', label: '远程控制', icon: Monitor },
-                    { key: 'file', label: '文件传输', icon: FolderSync },
                     { key: 'view', label: '仅查看', icon: Eye },
                   ] as const
                 ).map(({ key, label, icon: Icon }) => (
@@ -600,20 +758,22 @@ export default function App() {
             <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs dark:border-white/10 dark:bg-[#11192B]">
               <div className="flex items-center justify-between">
                 <h3 className="text-[14px] font-bold text-slate-900 dark:text-white">最近的连接</h3>
-                <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
                   点击一键重连
                 </span>
               </div>
 
               {recents.length === 0 ? (
-                <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
+                <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
                   暂无最近连接记录，连接过的主机将自动展示在这里
                 </div>
               ) : (
                 <div className="mt-3 space-y-2">
                   {recents.map((item) => {
                     const saved = devices.find((d) => d.remoteId.replace(/\D/g, '') === item.id);
-                    const isOffline = Boolean(saved && !saved.isOnline);
+                    const canConnect = saved ? (saved.mobileReady ?? saved.isOnline) : true;
+                    const pcOnly = Boolean(saved && saved.isOnline && saved.mobileReady === false);
+                    const isOffline = Boolean(saved && !canConnect);
                     return (
                       <button
                         key={item.id}
@@ -632,7 +792,7 @@ export default function App() {
                             {saved && (
                               <span
                                 className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-[#0B1120] ${
-                                  saved.isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                                  canConnect ? 'bg-emerald-500' : pcOnly ? 'bg-amber-400' : 'bg-slate-400'
                                 }`}
                               />
                             )}
@@ -642,8 +802,12 @@ export default function App() {
                               <span className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-white">
                                 {saved?.name || item.alias}
                               </span>
-                              {isOffline ? (
-                                <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-white/10 dark:text-slate-400">
+                              {pcOnly ? (
+                                <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                  仅支持电脑端
+                                </span>
+                              ) : isOffline ? (
+                                <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
                                   离线
                                 </span>
                               ) : (
@@ -662,11 +826,11 @@ export default function App() {
                         <span
                           className={`shrink-0 text-xs font-semibold ${
                             isOffline
-                              ? 'text-slate-400 dark:text-slate-500'
+                              ? 'text-slate-500 dark:text-slate-400'
                               : 'text-blue-600 dark:text-sky-400'
                           }`}
                         >
-                          {isOffline ? '离线' : '连接 →'}
+                          {pcOnly ? '仅电脑端' : isOffline ? '离线' : '连接 →'}
                         </span>
                       </button>
                     );
@@ -757,13 +921,44 @@ export default function App() {
                   立即登录 / 注册
                 </button>
               </div>
+            ) : devicesError && devices.length === 0 ? (
+              <div className="rounded-3xl border border-rose-200/80 bg-white p-8 text-center dark:border-rose-500/25 dark:bg-[#11192B]">
+                <AlertCircle className="mx-auto h-9 w-9 text-rose-500 dark:text-rose-400" />
+                <div className="mt-2.5 text-sm font-semibold text-slate-900 dark:text-white">
+                  无法获取设备列表
+                </div>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{devicesError}</p>
+                <button
+                  type="button"
+                  onClick={fetchCloudData}
+                  className="mt-4 inline-flex h-10 items-center gap-1.5 rounded-2xl bg-[#2563EB] px-5 text-xs font-semibold text-white active:scale-95"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${devicesLoading ? 'animate-spin' : ''}`} />
+                  重新加载
+                </button>
+              </div>
             ) : filteredDevices.length === 0 ? (
-              <div className="rounded-3xl border border-slate-200/80 bg-white p-8 text-center text-xs text-slate-400 dark:border-white/10 dark:bg-[#11192B] dark:text-slate-500">
+              <div className="rounded-3xl border border-slate-200/80 bg-white p-8 text-center text-xs text-slate-500 dark:border-white/10 dark:bg-[#11192B] dark:text-slate-400">
                 暂无匹配的托管设备，点击右上角「+ 添加」录入主机
               </div>
             ) : (
               <div className="space-y-2.5">
-                {filteredDevices.map((d) => (
+                {devicesError && (
+                  <div className="flex items-center justify-between rounded-2xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
+                    <span className="truncate">{devicesError}</span>
+                    <button
+                      type="button"
+                      onClick={fetchCloudData}
+                      className="ml-2 shrink-0 font-semibold underline"
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+                {filteredDevices.map((d) => {
+                  const canConnect = d.mobileReady ?? d.isOnline;
+                  const pcOnly = d.isOnline && d.mobileReady === false;
+                  return (
                   <div
                     key={d.id}
                     className="rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-xs dark:border-white/10 dark:bg-[#11192B]"
@@ -774,12 +969,12 @@ export default function App() {
                           <Laptop className="h-5 w-5" />
                           <span
                             className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-white dark:border-[#11192B] ${
-                              d.isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                              canConnect ? 'bg-emerald-500' : pcOnly ? 'bg-amber-400' : 'bg-slate-400'
                             }`}
                           />
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="truncate text-[14px] font-semibold text-slate-900 dark:text-white">
                               {d.name}
                             </span>
@@ -788,12 +983,14 @@ export default function App() {
                             </span>
                             <span
                               className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
-                                d.isOnline
+                                canConnect
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
-                                  : 'bg-slate-100 text-slate-500 dark:bg-white/10 dark:text-slate-400'
+                                  : pcOnly
+                                  ? 'bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
+                                  : 'bg-slate-100 text-slate-600 dark:bg-white/10 dark:text-slate-300'
                               }`}
                             >
-                              {d.isOnline ? '在线' : '离线'}
+                              {canConnect ? '在线' : pcOnly ? '仅支持电脑端' : '离线'}
                             </span>
                           </div>
                           <div className="mt-0.5 font-mono text-xs text-slate-500 dark:text-slate-400">
@@ -804,8 +1001,9 @@ export default function App() {
 
                       <button
                         type="button"
+                        disabled={submitting}
                         onClick={() => handleToggleFavorite(d)}
-                        className="p-1.5 text-slate-400"
+                        className="p-1.5 text-slate-500 disabled:opacity-40 dark:text-slate-400"
                         aria-label="收藏"
                       >
                         <Star
@@ -844,7 +1042,7 @@ export default function App() {
                         </button>
                       </div>
 
-                      {d.isOnline ? (
+                      {canConnect ? (
                         <button
                           type="button"
                           onClick={() =>
@@ -859,14 +1057,15 @@ export default function App() {
                         <button
                           type="button"
                           disabled
-                          className="flex cursor-not-allowed items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-1.5 text-xs font-semibold text-slate-400 dark:border-white/10 dark:bg-white/5 dark:text-slate-500"
+                          className="flex cursor-not-allowed items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-1.5 text-xs font-semibold text-slate-500 dark:border-white/10 dark:bg-white/5 dark:text-slate-400"
                         >
-                          设备离线
+                          {pcOnly ? '仅支持电脑端' : '设备离线'}
                         </button>
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -962,7 +1161,7 @@ export default function App() {
                   {accountSubTab === 'sessions' ? (
                     <div className="mt-3 space-y-2">
                       {sessions.length === 0 ? (
-                        <div className="py-6 text-center text-xs text-slate-400">暂无活跃会话</div>
+                        <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">暂无活跃会话</div>
                       ) : (
                         sessions.map((s) => (
                           <div
@@ -986,8 +1185,9 @@ export default function App() {
                             {!s.isCurrent && (
                               <button
                                 type="button"
+                                disabled={submitting}
                                 onClick={() => handleRevokeSession(s.id)}
-                                className="shrink-0 rounded-xl border border-rose-200 px-2.5 py-1 text-[11px] font-semibold text-rose-600 dark:border-rose-500/30 dark:text-rose-400"
+                                className="shrink-0 rounded-xl border border-rose-200 px-2.5 py-1 text-[11px] font-semibold text-rose-600 disabled:opacity-50 dark:border-rose-500/30 dark:text-rose-400"
                               >
                                 下线
                               </button>
@@ -999,7 +1199,7 @@ export default function App() {
                   ) : (
                     <div className="mt-3 space-y-2">
                       {reports.length === 0 ? (
-                        <div className="py-6 text-center text-xs text-slate-400">暂无连接记录</div>
+                        <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">暂无连接记录</div>
                       ) : (
                         reports.slice(0, 20).map((r) => (
                           <div
@@ -1176,8 +1376,19 @@ export default function App() {
                   </span>
                 </button>
                 {updateInfo && (
-                  <div className="px-1 text-[11.5px] text-emerald-600 dark:text-emerald-400">
-                    {updateInfo}
+                  <div className="flex items-center justify-between px-1 text-[11.5px] text-emerald-700 dark:text-emerald-400">
+                    <span>{updateInfo.text}</span>
+                    {updateInfo.downloadUrl && (
+                      <a
+                        href={updateInfo.downloadUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-blue-600 underline dark:text-sky-400"
+                      >
+                        <span>前往下载</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
                   </div>
                 )}
               </div>
@@ -1239,6 +1450,27 @@ export default function App() {
           sessionTicket={activeRemote.sessionTicket}
           displayQuality={prefs.displayQuality}
           touchMode={prefs.touchMode}
+          onChangeQuality={(q) => updatePref('displayQuality', q)}
+          onReconnect={async () => {
+            const res = await apiRequest<{
+              verified?: boolean | null;
+              sessionTicket?: string;
+              hostOnline?: boolean;
+            }>('/api/v1/devices/verify-password', {
+              method: 'POST',
+              body: {
+                remoteId: activeRemote.remoteId,
+                passwordHash: activeRemote.passwordHash,
+                mode: activeRemote.mode,
+              },
+            });
+            if (!res.ok || res.data.verified === false || res.data.hostOnline === false || !res.data.sessionTicket) {
+              return null;
+            }
+            const freshTicket = res.data.sessionTicket;
+            setActiveRemote((prev) => (prev ? { ...prev, sessionTicket: freshTicket } : null));
+            return freshTicket;
+          }}
           onDisconnect={() => {
             setActiveRemote(null);
             showToast('已断开远程会话');
@@ -1321,11 +1553,12 @@ export default function App() {
               />
               <input
                 required
+                disabled={Boolean(devModal.editingId)}
                 inputMode="numeric"
                 value={devModal.remoteId}
                 onChange={(e) => setDevModal({ ...devModal, remoteId: formatDeviceId(e.target.value) })}
                 placeholder="9 位设备 ID"
-                className="h-11 w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-white"
+                className="h-11 w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-white/10 dark:bg-[#090E1A] dark:text-white"
               />
               <input
                 value={devModal.groupName}
@@ -1343,9 +1576,10 @@ export default function App() {
             </div>
             <button
               type="submit"
-              className="mt-5 h-12 w-full rounded-2xl bg-[#2563EB] text-sm font-semibold text-white"
+              disabled={submitting}
+              className="mt-5 h-12 w-full rounded-2xl bg-[#2563EB] text-sm font-semibold text-white disabled:opacity-50"
             >
-              保存设备
+              {submitting ? '正在保存...' : '保存设备'}
             </button>
           </form>
         </div>
@@ -1369,10 +1603,11 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={submitting}
                 onClick={handleDeleteDevice}
-                className="h-10 flex-1 rounded-xl bg-rose-600 text-xs font-semibold text-white"
+                className="h-10 flex-1 rounded-xl bg-rose-600 text-xs font-semibold text-white disabled:opacity-50"
               >
-                确认移除
+                {submitting ? '移除中...' : '确认移除'}
               </button>
             </div>
           </div>
@@ -1412,9 +1647,10 @@ export default function App() {
             </div>
             <button
               type="submit"
-              className="mt-4 h-11 w-full rounded-2xl bg-[#2563EB] text-xs font-semibold text-white"
+              disabled={submitting}
+              className="mt-4 h-11 w-full rounded-2xl bg-[#2563EB] text-xs font-semibold text-white disabled:opacity-50"
             >
-              确认修改
+              {submitting ? '正在保存...' : '确认修改'}
             </button>
           </form>
         </div>
@@ -1424,8 +1660,14 @@ export default function App() {
       {toast && (
         <div className="pointer-events-none fixed right-4 bottom-24 left-4 z-50 flex justify-center">
           <div className="flex items-center gap-2 rounded-2xl bg-slate-900/95 px-4 py-2.5 text-xs font-medium text-white shadow-xl dark:bg-white dark:text-slate-900">
-            <CheckCircle2 className="h-4 w-4 text-emerald-400 dark:text-emerald-600" />
-            <span>{toast}</span>
+            {toast.type === 'error' ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 dark:text-rose-600" />
+            ) : toast.type === 'info' ? (
+              <Info className="h-4 w-4 shrink-0 text-sky-400 dark:text-blue-600" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400 dark:text-emerald-600" />
+            )}
+            <span>{toast.msg}</span>
           </div>
         </div>
       )}

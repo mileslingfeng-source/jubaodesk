@@ -20,19 +20,25 @@ export function AdminLogin({ onSuccess, onBackHome }: Props) {
     e.preventDefault();
     setErr('');
     setLoading(true);
-    const r = await fetch('/api/v1/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account, password, deviceName: '总后台 Web 控制台', osInfo: navigator.platform }),
-    });
-    const d = await r.json().catch(() => ({}));
-    setLoading(false);
-    if (r.ok && d.token && d.user?.role === 'admin') {
-      localStorage.setItem('jb_admin_token', d.token);
-      onSuccess(d.token);
-    } else {
-      setErr(d.message || '账号或密码错误，或非超级管理员账号');
+    try {
+      const r = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account, password, deviceName: '总后台 Web 控制台', osInfo: navigator.platform }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.token && d.user?.role === 'admin') {
+        localStorage.setItem('jb_admin_token', d.token);
+        onSuccess(d.token);
+      } else {
+        setErr(d.message || '账号或密码错误，或非超级管理员账号');
+        setShake((k) => k + 1);
+      }
+    } catch {
+      setErr('网络连接异常，请检查网络后重试');
       setShake((k) => k + 1);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -55,7 +61,7 @@ export function AdminLogin({ onSuccess, onBackHome }: Props) {
             </span>
             <div>
               <div className="text-lg font-extrabold tracking-tight">JubaoDesk Console</div>
-              <div className="text-xs text-blue-100">全局运营与安全审计总后台 · v1.8.3</div>
+              <div className="text-xs text-blue-100">全局运营与安全审计总后台 · v1.8.4</div>
             </div>
           </div>
 

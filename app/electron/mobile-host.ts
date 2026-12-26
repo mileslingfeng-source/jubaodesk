@@ -2,7 +2,7 @@ import tls from 'node:tls';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { clipboard, desktopCapturer, screen } from 'electron';
 
 function logHost(_msg: string): void {
@@ -192,20 +192,26 @@ const HOTKEY_MAP: Record<string, number[]> = {
   'Ctrl+Alt+Del': [0x11, 0x10, 0x1b],
 };
 
+const MAX_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+const LIVENESS_TIMEOUT_MS = 75_000;
+
 export class MobileRemoteHost {
   private cb: MobileHostCallbacks;
   private socket: tls.TLSSocket | net.Socket | null = null;
   private connected = false;
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private livenessTimer: NodeJS.Timeout | null = null;
+  private lastActivityAt = 0;
   private reconnectDelayMs = 2000;
-  private rxBuf = Buffer.alloc(0);
+  private rxBuf: Buffer = Buffer.alloc(0);
   private streaming = false;
   private streamMode: 'desktop' | 'file' | 'view' = 'desktop';
   private streamQuality: 'auto' | 'best' | 'speed' = 'auto';
-  private inputProc: ChildProcessWithoutNullStreams | null = null;
-  private captureProc: ChildProcessWithoutNullStreams | null = null;
-  private capBuf = Buffer.alloc(0);
+  private inputProc: ChildProcess | null = null;
+  private captureProc: ChildProcess | null = null;
+  private capBuf: Buffer = Buffer.alloc(0);
   private wgcTimer: NodeJS.Timeout | null = null;
   private wgcBusy = false;
   private wgcFirstLogged = false;
@@ -218,6 +224,15 @@ export class MobileRemoteHost {
   start(): void {
     this.stopped = false;
     this.connectSoon(200);
+  }
+
+  reconnectNow(): void {
+    if (this.stopped) return;
+    this.reconnectDelayMs = 2000;
+    const wasStreaming = this.streaming;
+    this.stopStreaming(wasStreaming);
+    this.closeSocket();
+    this.connectSoon(150);
   }
 
   stop(): void {
@@ -256,6 +271,10 @@ export class MobileRemoteHost {
 
   private closeSocket(): void {
     this.connected = false;
+    if (this.livenessTimer) {
+      clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
+    }
     if (this.socket) {
       try {
         this.socket.destroy();
@@ -292,6 +311,7 @@ export class MobileRemoteHost {
 
     this.socket = sock;
     sock.setNoDelay(true);
+    sock.setKeepAlive(true, 30_000);
 
     let handshakeDone = false;
     let headerBuf = Buffer.alloc(0);
@@ -312,8 +332,14 @@ export class MobileRemoteHost {
     else sock.on('connect', sendUpgrade);
 
     sock.on('data', (chunk: Buffer) => {
+      this.lastActivityAt = Date.now();
       if (!handshakeDone) {
         headerBuf = Buffer.concat([headerBuf, chunk]);
+        if (headerBuf.length > MAX_HEADER_BYTES) {
+          this.closeSocket();
+          this.scheduleReconnect();
+          return;
+        }
         const idx = headerBuf.indexOf('\r\n\r\n');
         if (idx === -1) return;
         const headStr = headerBuf.subarray(0, idx).toString('utf8');
@@ -324,7 +350,27 @@ export class MobileRemoteHost {
         }
         handshakeDone = true;
         this.connected = true;
+        this.lastActivityAt = Date.now();
         this.reconnectDelayMs = 2000;
+        if (this.livenessTimer) clearInterval(this.livenessTimer);
+        this.livenessTimer = setInterval(() => {
+          if (!this.connected || !this.socket || this.socket.destroyed) return;
+          const idleMs = Date.now() - this.lastActivityAt;
+          if (idleMs > LIVENESS_TIMEOUT_MS) {
+            this.closeSocket();
+            this.scheduleReconnect();
+            return;
+          }
+          if (idleMs > 30_000) {
+            try {
+              this.socket.write(encodeClientFrame(0x9, Buffer.alloc(0)));
+            } catch {
+              this.closeSocket();
+              this.scheduleReconnect();
+            }
+          }
+        }, 20_000);
+        if (this.livenessTimer.unref) this.livenessTimer.unref();
         const rest = headerBuf.subarray(idx + 4);
         headerBuf = Buffer.alloc(0);
         if (rest.length > 0) this.onWsData(rest);
@@ -380,8 +426,18 @@ export class MobileRemoteHost {
         offset = 4;
       } else if (payloadLen === 127) {
         if (this.rxBuf.length < 10) return;
-        payloadLen = Number(this.rxBuf.readBigUInt64BE(2));
+        const bigLen = this.rxBuf.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_FRAME_BYTES)) {
+          this.closeSocket();
+          return;
+        }
+        payloadLen = Number(bigLen);
         offset = 10;
+      }
+
+      if (payloadLen > MAX_FRAME_BYTES) {
+        this.closeSocket();
+        return;
       }
 
       const maskLen = masked ? 4 : 0;
@@ -482,6 +538,12 @@ export class MobileRemoteHost {
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', psEncoded(PS_INPUT_SCRIPT)],
         { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] }
       );
+      proc.on('error', () => {
+        if (this.inputProc === proc) this.inputProc = null;
+      });
+      proc.stdin.on('error', () => {
+        if (this.inputProc === proc) this.killInputHelper();
+      });
       proc.on('exit', () => {
         if (this.inputProc === proc) this.inputProc = null;
       });
@@ -494,7 +556,7 @@ export class MobileRemoteHost {
   private sendInputCommand(line: string): void {
     this.ensureInputHelper();
     try {
-      this.inputProc?.stdin.write(line + '\n');
+      this.inputProc?.stdin?.write(line + '\n');
     } catch {
       this.killInputHelper();
     }
@@ -562,6 +624,9 @@ export class MobileRemoteHost {
           }
           this.sendBinary(frame);
         }
+      });
+      proc.on('error', () => {
+        if (this.captureProc === proc) this.captureProc = null;
       });
       proc.on('exit', (code) => {
         logHost(`captureProc exited code=${code}`);

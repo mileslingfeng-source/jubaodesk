@@ -1,6 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { pathToFileURL } from 'node:url';
 import {
   db,
   DB_PATH,
@@ -70,8 +71,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.8.3',
-  buildSha: process.env.BUILD_SHA || 'prod-1.8.3',
+  version: '1.8.4',
+  buildSha: process.env.BUILD_SHA || 'prod-1.8.4',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -114,8 +115,20 @@ const DEVICE_ONLINE_TTL_MS = 45 * 1000;
 const geoCache = new Map();
 const loginFailMap = new Map(); // key -> { count, resetAt }
 const verifyFailMap = new Map(); // key -> { count, resetAt }
+const MAX_FAIL_MAP_SIZE = 10000;
 const VERIFY_MAX_FAILS = 8;
 const VERIFY_WINDOW_MS = 10 * 60 * 1000;
+
+function pruneBoundedMap(map, now) {
+  for (const [k, v] of map) {
+    if (v.resetAt <= now) map.delete(k);
+  }
+  while (map.size >= MAX_FAIL_MAP_SIZE) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 // Bounded cache eviction every 5 minutes to prevent OOM under IP/account flood
 setInterval(() => {
@@ -145,6 +158,7 @@ function recordVerifyFailure(ip, remoteId) {
   const now = Date.now();
   const entry = verifyFailMap.get(key);
   if (!entry || entry.resetAt <= now) {
+    if (!entry && verifyFailMap.size >= MAX_FAIL_MAP_SIZE) pruneBoundedMap(verifyFailMap, now);
     verifyFailMap.set(key, { count: 1, resetAt: now + VERIFY_WINDOW_MS });
   } else {
     entry.count += 1;
@@ -172,6 +186,7 @@ function recordLoginFailure(ip, account) {
   const now = Date.now();
   const entry = loginFailMap.get(key);
   if (!entry || entry.resetAt <= now) {
+    if (!entry && loginFailMap.size >= MAX_FAIL_MAP_SIZE) pruneBoundedMap(loginFailMap, now);
     loginFailMap.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
   } else {
     entry.count += 1;
@@ -187,13 +202,22 @@ function refreshStaleDevicesOffline() {
   db.prepare('UPDATE devices SET is_online = 0 WHERE is_online = 1 AND last_seen_at < ?').run(cutoff);
 }
 
-function getClientIp(req) {
-  const cfIp = req.headers['cf-connecting-ip'];
-  const fwd = cfIp || req.headers['x-forwarded-for'] || req.headers['x-real-ip'];
-  let ip = Array.isArray(fwd) ? fwd[0] : (fwd || req.socket.remoteAddress || '127.0.0.1');
+const TRUSTED_LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+export function getClientIp(req) {
+  const remote = String(req?.socket?.remoteAddress || '127.0.0.1').trim();
+  let ip = remote;
+  if (TRUSTED_LOOPBACK_ADDRS.has(remote)) {
+    const realIp = req?.headers?.['x-real-ip'];
+    const cfIp = process.env.TRUST_CF_HEADER === 'true' ? req?.headers?.['cf-connecting-ip'] : undefined;
+    const picked = realIp || cfIp;
+    if (picked) {
+      ip = Array.isArray(picked) ? picked[0] : picked;
+    }
+  }
   ip = String(ip).split(',')[0].trim().replace(/^::ffff:/, '');
   if (ip === '::1') ip = '127.0.0.1';
-  return ip;
+  return ip || '127.0.0.1';
 }
 
 async function lookupGeoIp(ip) {
@@ -269,15 +293,28 @@ async function readBody(req) {
     chunks.push(chunk);
   }
   if (chunks.length === 0) return {};
-  try {
-    let buf = Buffer.concat(chunks);
-    const enc = String(req.headers['content-encoding'] || '').toLowerCase();
-    if (enc === 'gzip') {
-      buf = zlib.gunzipSync(buf);
+  let buf = Buffer.concat(chunks);
+  const enc = String(req.headers['content-encoding'] || '').toLowerCase();
+  if (enc === 'gzip') {
+    try {
+      buf = zlib.gunzipSync(buf, { maxOutputLength: MAX_BODY_BYTES * 2 });
+    } catch (e) {
+      const isTooLarge = e?.code === 'ERR_BUFFER_TOO_LARGE' || e instanceof RangeError;
+      const err = new Error(isTooLarge ? '解压后请求体过大' : '无效的压缩请求体');
+      err.statusCode = isTooLarge ? 413 : 400;
+      err.code = isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'INVALID_GZIP';
+      throw err;
     }
-    return JSON.parse(buf.toString('utf8'));
+  }
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
   } catch {
-    return {};
+    const err = new Error('请求体 JSON 格式无效');
+    err.statusCode = 400;
+    err.code = 'INVALID_JSON';
+    throw err;
   }
 }
 
@@ -321,24 +358,26 @@ function getAuthUser(req) {
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
   const decoded = verifyToken(token);
-  if (!decoded?.uid) return null;
+  if (!decoded?.uid || !decoded.jti) return null;
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.uid);
   if (!user || user.status !== 'active') return null;
-  if (decoded.tv !== undefined && Number(decoded.tv) !== Number(user.token_version || 1)) {
+  if (Number(decoded.tv) !== Number(user.token_version || 1)) {
     return null;
   }
-  if (decoded.jti) {
-    const sess = db.prepare('SELECT id, revoked FROM user_sessions WHERE jti = ? AND user_id = ?').get(decoded.jti, user.id);
-    if (sess && sess.revoked) return null;
-    if (sess) {
-      try {
-        db.prepare('UPDATE user_sessions SET last_active_at = ? WHERE id = ?').run(new Date().toISOString(), sess.id);
-      } catch {
-        // non-fatal
-      }
+  const sess = db
+    .prepare('SELECT id, revoked, last_active_at FROM user_sessions WHERE jti = ? AND user_id = ?')
+    .get(decoded.jti, user.id);
+  if (!sess || sess.revoked) return null;
+  const nowMs = Date.now();
+  const lastActiveMs = sess.last_active_at ? Date.parse(sess.last_active_at) : 0;
+  if (!Number.isFinite(lastActiveMs) || nowMs - lastActiveMs >= 60_000) {
+    try {
+      db.prepare('UPDATE user_sessions SET last_active_at = ? WHERE id = ?').run(new Date(nowMs).toISOString(), sess.id);
+    } catch {
+      // non-fatal
     }
-    user._jti = decoded.jti;
   }
+  user._jti = decoded.jti;
   return user;
 }
 
@@ -452,10 +491,15 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
+      const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+      const rawBytes = body.bytesSize === undefined || body.bytesSize === null ? 139690000 : Number(body.bytesSize);
+      const clampedBytes = Number.isFinite(rawBytes)
+        ? Math.min(MAX_DOWNLOAD_BYTES, Math.max(0, Math.floor(rawBytes)))
+        : 0;
       recordDownloadEvent(db, {
-        version: body.version || '1.8.3',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.8.3-x64.exe',
-        bytesSize: body.bytesSize || 139690000,
+        version: body.version || '1.8.4',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.8.4-x64.exe',
+        bytesSize: clampedBytes,
         ip,
         geo,
         userAgent: req.headers['user-agent'] || '',
@@ -509,14 +553,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.3', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.4', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.8.3',
-        minSupportedVersion: '1.8.3',
+        latestVersion: '1.8.4',
+        minSupportedVersion: '1.8.4',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -879,11 +923,11 @@ const server = http.createServer(async (req, res) => {
       }
       const user = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
       if (!user) {
-        return sendJson(res, 404, { code: 'EMAIL_NOT_FOUND', message: '未找到该邮箱对应的账号' });
+        return sendJson(res, 400, { code: 'INVALID_CODE', message: '邮箱验证码无效或已过期，请重新获取' });
       }
       const otpCheck = verifyOtpSecure(email, 'reset', code);
       if (!otpCheck.ok) {
-        return sendJson(res, 400, { code: 'INVALID_CODE', message: otpCheck.message });
+        return sendJson(res, 400, { code: 'INVALID_CODE', message: '邮箱验证码无效或已过期，请重新获取' });
       }
       const { hash, salt } = hashPassword(newPassword);
       db.prepare('UPDATE users SET password_hash = ?, salt = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(
@@ -891,7 +935,15 @@ const server = http.createServer(async (req, res) => {
         salt,
         user.id
       );
+      db.prepare('UPDATE user_sessions SET revoked = 1 WHERE user_id = ?').run(user.id);
       return sendJson(res, 200, { ok: true, message: '密码已成功重置，请使用新密码登录' });
+    }
+
+    if (method === 'POST' && p === '/api/v1/auth/logout') {
+      const user = getAuthUser(req);
+      if (!user) return sendJson(res, 401, { code: 'UNAUTHORIZED', message: '请先登录' });
+      db.prepare('UPDATE user_sessions SET revoked = 1 WHERE jti = ? AND user_id = ?').run(user._jti, user.id);
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && p === '/api/v1/auth/me') {
@@ -1045,42 +1097,41 @@ const server = http.createServer(async (req, res) => {
       const passwordHash = String(body.passwordHash || '').trim();
       const hostSecret = String(body.hostSecret || '').trim();
       const hostSecretHash = hostSecret.length >= 16 ? crypto.createHash('sha256').update(hostSecret).digest('hex') : '';
+      const existingHashRow = db
+        .prepare('SELECT host_secret_hash FROM device_auth_hashes WHERE remote_id = ?')
+        .get(remoteId);
+      const authedUser = getAuthUser(req);
+      const ownsDevice = authedUser
+        ? Boolean(db.prepare('SELECT id FROM devices WHERE user_id = ? AND remote_id = ?').get(authedUser.id, remoteId))
+        : false;
+      let secretMatched = false;
+      if (existingHashRow?.host_secret_hash && hostSecretHash) {
+        const a = Buffer.from(existingHashRow.host_secret_hash, 'utf8');
+        const b = Buffer.from(hostSecretHash, 'utf8');
+        secretMatched = a.length === b.length && crypto.timingSafeEqual(a, b);
+      }
+      if (existingHashRow?.host_secret_hash && !secretMatched && !ownsDevice) {
+        return sendJson(res, 403, { code: 'FORBIDDEN', message: '设备密钥校验失败' });
+      }
       const ip = getClientIp(req);
       const geo = getGeoFast(ip, req);
       recordInstallHeartbeat(db, {
         deviceId: remoteId,
         hostname,
         osName: osName || 'Windows',
-        appVersion: String(body.version || '1.8.3'),
+        appVersion: String(body.version || '1.8.4'),
         ip,
         geo,
       });
       if (/^[a-f0-9]{64}$/i.test(passwordHash)) {
-        const existingHashRow = db
-          .prepare('SELECT host_secret_hash FROM device_auth_hashes WHERE remote_id = ?')
-          .get(remoteId);
-        const authedUser = getAuthUser(req);
-        const ownsDevice = authedUser
-          ? Boolean(db.prepare('SELECT id FROM devices WHERE user_id = ? AND remote_id = ?').get(authedUser.id, remoteId))
-          : false;
-        let canUpdateHash = false;
-        if (!existingHashRow || !existingHashRow.host_secret_hash) {
-          canUpdateHash = true;
-        } else if (hostSecretHash) {
-          const a = Buffer.from(existingHashRow.host_secret_hash, 'utf8');
-          const b = Buffer.from(hostSecretHash, 'utf8');
-          canUpdateHash = a.length === b.length && crypto.timingSafeEqual(a, b);
-        }
-        if (canUpdateHash || ownsDevice) {
-          db.prepare(
-            `INSERT INTO device_auth_hashes (remote_id, pwd_hash, host_secret_hash, updated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(remote_id) DO UPDATE SET
-               pwd_hash = excluded.pwd_hash,
-               host_secret_hash = CASE WHEN excluded.host_secret_hash != '' THEN excluded.host_secret_hash ELSE device_auth_hashes.host_secret_hash END,
-               updated_at = excluded.updated_at`
-          ).run(remoteId, passwordHash.toLowerCase(), hostSecretHash, now);
-        }
+        db.prepare(
+          `INSERT INTO device_auth_hashes (remote_id, pwd_hash, host_secret_hash, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(remote_id) DO UPDATE SET
+             pwd_hash = excluded.pwd_hash,
+             host_secret_hash = CASE WHEN excluded.host_secret_hash != '' THEN excluded.host_secret_hash ELSE device_auth_hashes.host_secret_hash END,
+             updated_at = excluded.updated_at`
+        ).run(remoteId, passwordHash.toLowerCase(), hostSecretHash, now);
       }
       db.prepare(
         `UPDATE devices
@@ -1105,16 +1156,14 @@ const server = http.createServer(async (req, res) => {
       const ip = getClientIp(req);
       const rl = checkVerifyRateLimit(ip, remoteId);
       if (rl.limited) {
-        recordSecurityEvent(db, {
-          eventType: 'VERIFY_BRUTE_FORCE',
-          severity: 'high',
+        guardian.reportThreat(
           ip,
-          country: String(req.headers['cf-ipcountry'] || '未知'),
-          path: p,
-          userAgent: req.headers['user-agent'] || '',
-          action: 'rate_limited',
-          detail: `Remote password brute-force blocked for target ${remoteId}`,
-        });
+          45,
+          'VERIFY_BRUTE_FORCE',
+          `Remote password brute-force blocked for target ${remoteId}`,
+          p,
+          req.headers['user-agent'] || ''
+        );
         return sendJson(res, 429, {
           ok: false,
           verified: false,
@@ -1132,6 +1181,14 @@ const server = http.createServer(async (req, res) => {
       const matched = a.length === b.length && crypto.timingSafeEqual(a, b);
       if (!matched) {
         recordVerifyFailure(ip, remoteId);
+        guardian.reportThreat(
+          ip,
+          15,
+          'VERIFY_PASSWORD_FAIL',
+          `Remote password mismatch for target ${remoteId}`,
+          p,
+          req.headers['user-agent'] || ''
+        );
         return sendJson(res, 200, {
           ok: true,
           verified: false,
@@ -1226,6 +1283,14 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { code: 'INVALID_DEVICE', message: '请填写设备名称与有效的设备 ID' });
       }
       let groupId = body.groupId ? Number(body.groupId) : null;
+      if (groupId !== null) {
+        const ownedGroup = db
+          .prepare('SELECT id FROM device_groups WHERE id = ? AND user_id = ?')
+          .get(groupId, user.id);
+        if (!ownedGroup) {
+          return sendJson(res, 400, { code: 'INVALID_GROUP', message: '所选分组不存在' });
+        }
+      }
       if (!groupId && body.groupName) {
         const gName = String(body.groupName).trim();
         const existingG = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, gName);
@@ -1250,8 +1315,7 @@ const server = http.createServer(async (req, res) => {
           `UPDATE devices
            SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, description = ?,
                os_name = CASE WHEN ? != '' THEN ? ELSE os_name END,
-               hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
-               last_seen_at = ?
+               hostname = CASE WHEN ? != '' THEN ? ELSE hostname END
            WHERE id = ? AND user_id = ?`
         ).run(
           name,
@@ -1263,7 +1327,6 @@ const server = http.createServer(async (req, res) => {
           String(body.osName || ''),
           String(body.hostname || ''),
           String(body.hostname || ''),
-          now,
           existing.id,
           user.id
         );
@@ -1382,9 +1445,10 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const pwd = String(item?.quickPassword || '').trim();
+        const initialOnline = isHostWsOnline(remoteId) ? 1 : 0;
         db.prepare(
           `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           user.id,
           groupId,
@@ -1395,6 +1459,7 @@ const server = http.createServer(async (req, res) => {
           String(item?.description || ''),
           String(item?.osName || 'Windows'),
           name,
+          initialOnline,
           now,
           now
         );
@@ -1411,7 +1476,36 @@ const server = http.createServer(async (req, res) => {
       if (!existing) return sendJson(res, 404, { code: 'NOT_FOUND', message: '设备不存在' });
       const body = await readBody(req);
       const name = String(body.name ?? existing.name).trim();
-      const groupId = body.groupId !== undefined ? (body.groupId ? Number(body.groupId) : null) : existing.group_id;
+      if (!name) {
+        return sendJson(res, 400, { code: 'INVALID_DEVICE', message: '设备名称不能为空' });
+      }
+      let groupId = existing.group_id;
+      if (body.groupId !== undefined) {
+        groupId = body.groupId ? Number(body.groupId) : null;
+        if (groupId !== null) {
+          const ownedGroup = db
+            .prepare('SELECT id FROM device_groups WHERE id = ? AND user_id = ?')
+            .get(groupId, user.id);
+          if (!ownedGroup) {
+            return sendJson(res, 400, { code: 'INVALID_GROUP', message: '所选分组不存在' });
+          }
+        }
+      } else if (body.groupName !== undefined) {
+        const gName = String(body.groupName || '').trim();
+        if (!gName) {
+          groupId = null;
+        } else {
+          const existingG = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, gName);
+          if (existingG) {
+            groupId = existingG.id;
+          } else {
+            const insG = db
+              .prepare('INSERT INTO device_groups (user_id, name, created_at) VALUES (?, ?, ?)')
+              .run(user.id, gName, new Date().toISOString());
+            groupId = Number(insG.lastInsertRowid);
+          }
+        }
+      }
       const desc = String(body.description ?? existing.description);
       const isFavorite = body.isFavorite !== undefined ? (body.isFavorite ? 1 : 0) : Number(existing.is_favorite || 0);
       let encPwd = existing.quick_password_enc;
@@ -1447,6 +1541,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (action === 'move_group') {
         let groupId = body.groupId ? Number(body.groupId) : null;
+        if (groupId !== null) {
+          const ownedGroup = db
+            .prepare('SELECT id FROM device_groups WHERE id = ? AND user_id = ?')
+            .get(groupId, user.id);
+          if (!ownedGroup) {
+            return sendJson(res, 400, { code: 'INVALID_GROUP', message: '所选分组不存在' });
+          }
+        }
         if (!groupId && body.groupName) {
           const g = db.prepare('SELECT id FROM device_groups WHERE user_id = ? AND name = ?').get(user.id, String(body.groupName).trim());
           if (g) groupId = g.id;
@@ -1470,7 +1572,8 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && p === '/api/v1/sessions') {
       const user = getAuthUser(req);
       const body = await readBody(req);
-      const sourceId = String(body.sourceDeviceId || '').replace(/\D/g, '');
+      const rawSource = String(body.sourceDeviceId || '').trim();
+      const sourceId = rawSource.toUpperCase() === 'MOBILE' ? 'MOBILE' : rawSource.replace(/\D/g, '');
       const targetId = String(body.targetDeviceId || '').replace(/\D/g, '');
       if (!targetId || targetId.length < 6) {
         return sendJson(res, 400, { code: 'INVALID_TARGET', message: '目标设备 ID 无效' });
@@ -1714,6 +1817,7 @@ const server = http.createServer(async (req, res) => {
         for (const k of allowedKeys) {
           if (body[k] !== undefined) updateSecuritySetting(db, k, body[k]);
         }
+        if (body.ip_whitelist !== undefined) guardian.invalidateWhitelistCache();
         return sendJson(res, 200, { ok: true, settings: getSecuritySettings(db) });
       }
 
@@ -1761,7 +1865,20 @@ const server = http.createServer(async (req, res) => {
         const id = Number(p.split('/')[5]);
         const body = await readBody(req);
         const status = body.status === 'disabled' ? 'disabled' : 'active';
-        db.prepare('UPDATE users SET status = ? WHERE id = ? AND role != ?').run(status, id, 'admin');
+        const resUpd =
+          status === 'disabled'
+            ? db
+                .prepare(
+                  'UPDATE users SET status = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ? AND role != ?'
+                )
+                .run(status, id, 'admin')
+            : db.prepare('UPDATE users SET status = ? WHERE id = ? AND role != ?').run(status, id, 'admin');
+        if (!resUpd.changes) {
+          return sendJson(res, 404, { code: 'NOT_FOUND', message: '用户不存在或不可修改' });
+        }
+        if (status === 'disabled') {
+          db.prepare('UPDATE user_sessions SET revoked = 1 WHERE user_id = ?').run(id);
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1946,10 +2063,37 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      const INSPECTABLE_TABLES = new Set([
+        'users',
+        'device_groups',
+        'devices',
+        'device_auth_hashes',
+        'login_logs',
+        'session_logs',
+        'password_resets',
+        'email_verifications',
+        'user_sessions',
+        'telemetry_issues',
+        'telemetry_events',
+        'web_visits',
+        'download_events',
+        'install_activations',
+        'traffic_samples',
+        'user_traffic_stats',
+        'security_events',
+        'security_settings',
+        'guardian_ip_bans',
+        'guardian_actions',
+        'guardian_audits',
+        'guardian_config',
+        'guardian_llm_reports',
+      ]);
+
       if (method === 'GET' && p === '/api/v1/admin/db/tables') {
         const tables = db
           .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
           .all()
+          .filter((t) => INSPECTABLE_TABLES.has(t.name))
           .map((t) => ({
             name: t.name,
             count: db.prepare(`SELECT COUNT(*) as c FROM "${t.name}"`).get().c,
@@ -1959,26 +2103,8 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'GET' && /^\/api\/v1\/admin\/db\/table\/[a-z_]+$/.test(p)) {
         const table = p.split('/').pop();
-        const allowed = [
-          'users',
-          'device_groups',
-          'devices',
-          'login_logs',
-          'session_logs',
-          'password_resets',
-          'email_verifications',
-          'telemetry_issues',
-          'telemetry_events',
-          'web_visits',
-          'download_events',
-          'install_activations',
-          'traffic_samples',
-          'user_traffic_stats',
-          'security_events',
-          'security_settings',
-        ];
-        if (!allowed.includes(table)) return sendJson(res, 400, { message: '无效数据表' });
-        const rows = db.prepare(`SELECT * FROM "${table}" ORDER BY id DESC LIMIT 100`).all();
+        if (!INSPECTABLE_TABLES.has(table)) return sendJson(res, 400, { message: '无效数据表' });
+        const rows = db.prepare(`SELECT * FROM "${table}" ORDER BY rowid DESC LIMIT 100`).all();
         // Mask secrets in DB inspector
         const safeRows = rows.map((r) => {
           const copy = { ...r };
@@ -1987,6 +2113,9 @@ const server = http.createServer(async (req, res) => {
           if ('code_hash' in copy && copy.code_hash) copy.code_hash = '[SHA-256]';
           if ('code' in copy && copy.code) copy.code = '••••••';
           if ('quick_password_enc' in copy && copy.quick_password_enc) copy.quick_password_enc = '[AES-256-GCM]';
+          if ('pwd_hash' in copy && copy.pwd_hash) copy.pwd_hash = '[SHA-256]';
+          if ('host_secret_hash' in copy && copy.host_secret_hash) copy.host_secret_hash = '[SHA-256]';
+          if ('jti' in copy && copy.jti) copy.jti = '[REDACTED]';
           return copy;
         });
         return sendJson(res, 200, { table, rows: safeRows });
@@ -2005,18 +2134,19 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, status, {
       code: err?.code || 'INTERNAL_ERROR',
-      message: String(err?.message || err),
+      message: status >= 500 ? '服务暂时繁忙，请稍后重试' : String(err?.message || '请求处理失败'),
     });
   }
 });
 
 attachMobileWsRelay(server, {
+  getClientIp,
   verifyHostAuth(deviceId, hostSecret) {
+    if (!hostSecret) return false;
     const row = db
       .prepare('SELECT host_secret_hash FROM device_auth_hashes WHERE remote_id = ?')
       .get(deviceId);
-    if (!row || !row.host_secret_hash) return Boolean(hostSecret && hostSecret.length >= 16);
-    if (!hostSecret) return false;
+    if (!row || !row.host_secret_hash) return false;
     const incomingHash = crypto.createHash('sha256').update(hostSecret).digest('hex');
     const a = Buffer.from(row.host_secret_hash, 'utf8');
     const b = Buffer.from(incomingHash, 'utf8');
@@ -2030,8 +2160,17 @@ attachMobileWsRelay(server, {
       db.prepare('UPDATE devices SET is_online = 0 WHERE remote_id = ?').run(deviceId);
     }
   },
+  onHostKeepalive(deviceId) {
+    const now = new Date().toISOString();
+    db.prepare('UPDATE devices SET is_online = 1, last_seen_at = ? WHERE remote_id = ?').run(now, deviceId);
+  },
 });
 
-server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
-  console.log(`JubaoDesk Backend Platform running at http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
-});
+const isMainModule = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMainModule) {
+  server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+    console.log(`JubaoDesk Backend Platform running at http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
+  });
+}
+
+export { server, guardian };

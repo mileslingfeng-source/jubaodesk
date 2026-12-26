@@ -29,10 +29,13 @@ const SENSITIVE_KEY_SET = new Set([
   'temppassword',
   'oldpassword',
   'newpassword',
+  'hostsecret',
+  'host_secret',
+  'ticket',
 ]);
 
 const SENSITIVE_KEY_PATTERN =
-  /(password|passwd|secret|token|authorization|cookie|api[_-]?key|credit[_-]?card|ssn|id[_-]?card|phone|email)/i;
+  /(password|passwd|secret|hostsecret|ticket|token|authorization|cookie|api[_-]?key|credit[_-]?card|ssn|id[_-]?card|phone|email)/i;
 
 const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
@@ -48,7 +51,7 @@ export function sanitizeString(str) {
       .replace(PHONE_RE, REDACTED);
     // Redact sensitive query params inside URLs
     out = out.replace(
-      /([?&](?:password|passwd|secret|token|api_key|apikey|email|phone)=)([^&#\s]+)/gi,
+      /([?&](?:password|passwd|secret|hostsecret|ticket|token|api_key|apikey|email|phone)=)([^&#\s]+)/gi,
       `$1${REDACTED}`
     );
     return out;
@@ -219,15 +222,30 @@ export class EventRingBuffer {
 
 /** Per-fingerprint rate limiter: max 10 detailed events / minute + suppressed count accumulation */
 export class FingerprintRateLimiter {
-  constructor(maxPerMinute = 10, windowMs = 60_000) {
+  constructor(maxPerMinute = 10, windowMs = 60_000, maxBuckets = 5000) {
     this.maxPerMinute = maxPerMinute;
     this.windowMs = windowMs;
+    this.maxBuckets = maxBuckets;
     this.buckets = new Map();
+  }
+
+  _prune(now) {
+    for (const [k, v] of this.buckets) {
+      if (now >= v.resetAt) this.buckets.delete(k);
+    }
+    while (this.buckets.size >= this.maxBuckets) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.buckets.delete(oldestKey);
+    }
   }
 
   check(fingerprint, now = Date.now()) {
     let b = this.buckets.get(fingerprint);
     if (!b || now >= b.resetAt) {
+      if (!b && this.buckets.size >= this.maxBuckets) {
+        this._prune(now);
+      }
       const prevSuppressed = b ? b.suppressed : 0;
       b = { count: 0, suppressed: 0, resetAt: now + this.windowMs };
       this.buckets.set(fingerprint, b);
@@ -283,8 +301,8 @@ export class TelemetryClient {
         : String(process.env.TELEMETRY_ENABLED ?? 'true').toLowerCase() !== 'false';
     this.endpoint = options.endpoint ?? process.env.TELEMETRY_ENDPOINT ?? '';
     this.service = options.service || 'jubaodesk-backend';
-    this.version = options.version || '1.8.3';
-    this.buildSha = options.buildSha || process.env.BUILD_SHA || 'local-1.8.3';
+    this.version = options.version || '1.8.4';
+    this.buildSha = options.buildSha || process.env.BUILD_SHA || 'local-1.8.4';
     this.environment = options.environment || process.env.NODE_ENV || 'production';
     this.sampleRate = Number(options.sampleRate ?? process.env.TELEMETRY_SAMPLE_RATE ?? 0.05);
     this.batchSize = Number(options.batchSize || 20);

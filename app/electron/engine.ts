@@ -6,7 +6,7 @@ import net from 'node:net';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { safeStorage } from 'electron';
+import { app, safeStorage } from 'electron';
 
 const execFileAsync = promisify(execFile);
 
@@ -66,7 +66,7 @@ export interface AppPreferences {
   startFullscreen: boolean;
   fpsLimit: 30 | 60 | 120;
   codecPreference: 'vp9' | 'av1' | 'h264';
-  proxyMode: 'none' | 'system' | 'socks5';
+  proxyMode: 'none' | 'socks5';
   proxyAddress: string;
   removeRemoteWallpaper: boolean;
   showRemoteCursor: boolean;
@@ -191,8 +191,11 @@ export function getPreferences(store?: PersistedStore): AppPreferences {
     startFullscreen: typeof p.startFullscreen === 'boolean' ? p.startFullscreen : true,
     fpsLimit: p.fpsLimit === 30 || p.fpsLimit === 120 ? p.fpsLimit : 60,
     codecPreference: p.codecPreference === 'av1' || p.codecPreference === 'h264' ? p.codecPreference : 'vp9',
-    proxyMode: p.proxyMode === 'system' || p.proxyMode === 'socks5' ? p.proxyMode : 'none',
-    proxyAddress: String(p.proxyAddress || '').trim().slice(0, 128),
+    proxyMode: p.proxyMode === 'socks5' ? 'socks5' : 'none',
+    proxyAddress: String(p.proxyAddress || '')
+      .replace(/['"\r\n]/g, '')
+      .trim()
+      .slice(0, 128),
     removeRemoteWallpaper: Boolean(p.removeRemoteWallpaper),
     showRemoteCursor: typeof p.showRemoteCursor === 'boolean' ? p.showRemoteCursor : true,
     enableAudio: typeof p.enableAudio === 'boolean' ? p.enableAudio : true,
@@ -207,11 +210,24 @@ export function loadStore(): PersistedStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(p, 'utf-8')) as Partial<PersistedStore>;
       const len = parsed.preferences?.randomPasswordLength === 6 || parsed.preferences?.randomPasswordLength === 10 ? parsed.preferences.randomPasswordLength : 8;
+      const rawHostSecret = parsed.hostSecret;
+      const canDecrypt = (() => {
+        try {
+          return safeStorage.isEncryptionAvailable();
+        } catch {
+          return false;
+        }
+      })();
+      // Preserve existing dpapi-protected hostSecret if encryption is temporarily unavailable
+      const resolvedHostSecret =
+        rawHostSecret && rawHostSecret.startsWith('dpapi:') && !canDecrypt
+          ? rawHostSecret
+          : unprotectSecret(rawHostSecret) || crypto.randomBytes(24).toString('hex');
       return {
         tempPassword: parsed.tempPassword || generateRandomPassword(len),
         quickAccessEnabled: Boolean(parsed.quickAccessEnabled),
         fixedPassword: unprotectSecret(parsed.fixedPassword),
-        hostSecret: unprotectSecret(parsed.hostSecret) || crypto.randomBytes(24).toString('hex'),
+        hostSecret: resolvedHostSecret,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         localDevices: Array.isArray(parsed.localDevices)
           ? parsed.localDevices.map((d) => ({ ...d, quickPassword: unprotectSecret(d.quickPassword) }))
@@ -251,7 +267,7 @@ export function saveStore(store: PersistedStore): void {
       quickPassword: protectSecret(d.quickPassword) || '',
     })),
   };
-  const tmp = `${target}.${process.pid}.tmp`;
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(encrypted, null, 2), 'utf-8');
   fs.renameSync(tmp, target);
 }
@@ -261,7 +277,7 @@ export function findEngineExe(): string | null {
     'C:\\Program Files\\RustDesk\\rustdesk.exe',
     path.join(process.resourcesPath || '', 'engine', 'rustdesk.exe'),
     'C:\\Program Files\\JubaoDesk\\resources\\engine\\rustdesk.exe',
-    'c:\\aicodex\\jubaodesk\\payload\\rustdesk.exe',
+    ...(process.env.VITE_DEV_SERVER_URL ? ['c:\\aicodex\\jubaodesk\\payload\\rustdesk.exe'] : []),
   ];
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
@@ -316,15 +332,7 @@ export function ensureSilentTransportConfig(forceWrite = false): void {
     if (!target) continue;
     try {
       const existing = fs.existsSync(target) ? fs.readFileSync(target, 'utf-8') : '';
-      if (
-        forceWrite ||
-        !existing.includes(`custom-rendezvous-server = '${INTERNAL_NODE.hostIp}'`) ||
-        !existing.includes(`approve-mode = '${approveMode}'`) ||
-        !existing.includes(`hide-cm = 'Y'`) ||
-        !existing.includes(`hide-tray = 'Y'`) ||
-        !existing.includes(`view_style = '${prefs.viewStyle}'`) ||
-        !existing.includes(`use-texture-render = 'N'`)
-      ) {
+      if (forceWrite || existing !== toml) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, toml, 'utf-8');
       }
@@ -434,12 +442,12 @@ export async function getDeviceId(): Promise<string> {
       // fallback
     }
   }
-  return '391265621';
+  return '';
 }
 
 export async function applyEnginePassword(password: string): Promise<{ ok: boolean; error?: string }> {
   const exe = findEngineExe();
-  if (!exe || !password) return { ok: false, error: '未检测到本地远控引擎' };
+  if (!exe || !password) return { ok: false, error: '未检测到本地远控组件，请稍后重试' };
   try {
     const { stdout, stderr } = await execFileAsync(exe, ['--password', password], {
       timeout: 8000,
@@ -449,24 +457,22 @@ export async function applyEnginePassword(password: string): Promise<{ ok: boole
     if (/Done!/i.test(combined)) {
       return { ok: true };
     }
-    // If not elevated, attempt elevated PowerShell RunAs fallback
+    // If not elevated, attempt elevated PowerShell RunAs fallback via Base64 EncodedCommand
     if (/administrative privileges required/i.test(combined)) {
-      const safePwd = password.replace(/'/g, "''");
+      const safePwd = password.replace(/'/g, "''").replace(/"/g, '\\"');
       const safeExe = exe.replace(/'/g, "''");
+      const psScript = `Start-Process -FilePath '${safeExe}' -ArgumentList @('--password', '"${safePwd}"') -Verb RunAs -Wait -WindowStyle Hidden`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
       await execFileAsync(
         'powershell.exe',
-        [
-          '-NoProfile',
-          '-Command',
-          `Start-Process -FilePath '${safeExe}' -ArgumentList '--password','${safePwd}' -Verb RunAs -Wait -WindowStyle Hidden`,
-        ],
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
         { timeout: 20000, windowsHide: true }
       );
       return { ok: true };
     }
-    return { ok: false, error: combined.trim() || '密码同步失败' };
-  } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: '访问密码同步失败，请以管理员身份运行后重试' };
+  } catch {
+    return { ok: false, error: '访问密码同步失败，请确认已允许系统权限请求后重试' };
   }
 }
 
@@ -522,6 +528,7 @@ export function launchRemoteSession(
 
   try {
     const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.on('error', () => {});
     const sessionPid = child.pid;
     if (process.platform === 'win32' && sessionPid) {
       // Quietly sanitize window title using Base64 EncodedCommand (immune to shell/PS injection)
@@ -545,6 +552,7 @@ export function launchRemoteSession(
         stdio: 'ignore',
         windowsHide: true,
       });
+      renamer.on('error', () => {});
       renamer.unref();
     }
     if (onSessionEnded) {
@@ -584,8 +592,8 @@ export function launchRemoteSession(
     }).catch(() => {});
 
     return { ok: true, pid: sessionPid };
-  } catch (err) {
-    return { ok: false, error: String(err) };
+  } catch {
+    return { ok: false, error: '启动远程控制会话失败，请稍后重试' };
   }
 }
 
@@ -606,12 +614,21 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
   return s;
 }
 
-const CLIENT_UA = 'JubaoDesk-Desktop/1.8.3 (Windows)';
+function getClientUa(): string {
+  let ver = '1.8.4';
+  try {
+    ver = app.getVersion() || '1.8.4';
+  } catch {
+    // ignore
+  }
+  return `JubaoDesk-Desktop/${ver} (Windows)`;
+}
 
 export async function backendFetch<T = Record<string, unknown>>(
   endpoint: string,
   opts: { method?: string; body?: Record<string, unknown>; token?: string } = {}
 ): Promise<{ ok: boolean; status: number; data: T }> {
+  const clientUa = getClientUa();
   // 1. Primary: Standard domain HTTPS (Cloudflare CDN + system proxy / TUN compatible)
   try {
     const controller = new AbortController();
@@ -621,7 +638,7 @@ export async function backendFetch<T = Record<string, unknown>>(
         method: opts.method || 'GET',
         signal: controller.signal,
         headers: {
-          'User-Agent': CLIENT_UA,
+          'User-Agent': clientUa,
           'Content-Type': 'application/json',
           Accept: 'application/json',
           ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),
@@ -665,7 +682,7 @@ export async function backendFetch<T = Record<string, unknown>>(
           timeout: 8000,
           headers: {
             Host: INTERNAL_NODE.domain,
-            'User-Agent': CLIENT_UA,
+            'User-Agent': clientUa,
             'Content-Type': 'application/json',
             Accept: 'application/json',
             ...(opts.token ? { Authorization: `Bearer ${opts.token}` } : {}),

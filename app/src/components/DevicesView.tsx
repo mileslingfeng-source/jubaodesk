@@ -65,7 +65,10 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
   const [editingGroupName, setEditingGroupName] = useState('');
 
   // Quick-Connect Password Prompt (when target has NO fixed password)
-  const [pwdPromptDevice, setPwdPromptDevice] = useState<ManagedDevice | null>(null);
+  const [pwdPromptDevice, setPwdPromptDevice] = useState<{
+    dev: ManagedDevice;
+    mode: 'desktop' | 'file' | 'view';
+  } | null>(null);
   const [oneTimePwd, setOneTimePwd] = useState('');
 
   const loadDevices = useCallback(async () => {
@@ -93,6 +96,11 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
   useEffect(() => {
     loadDevices();
   }, [loadDevices, data.authUser]);
+
+  // Clear cross-page selection when query/filter/page/account changes to prevent accidental deletion
+  useEffect(() => {
+    setSelectedIds([]);
+  }, [page, pageSize, filter, groupFilter, search, data.authUser]);
 
   // Real-time multi-device sync: refresh cloud device list on window focus & every 30s
   useEffect(() => {
@@ -123,11 +131,15 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
       onToast('不能远程控制本机自己，请在其他电脑登录同一账号连接此主机');
       return;
     }
+    if (!dev.isOnline) {
+      onToast('目标设备当前离线，请先在对方电脑打开 JubaoDesk');
+      return;
+    }
     if (dev.hasQuickAccess && dev.quickPassword) {
       await onConnect(dev.remoteId, mode, dev.quickPassword, dev.name);
       return;
     }
-    setPwdPromptDevice(dev);
+    setPwdPromptDevice({ dev, mode });
     setOneTimePwd('');
   };
 
@@ -253,8 +265,12 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
       onUnauthorized();
       return;
     }
+    if (!res.ok) {
+      onToast(res.message || '删除设备失败，请稍后重试');
+      return;
+    }
     setSelectedIds((cur) => cur.filter((x) => x !== id));
-    onToast('已移除远程设备');
+    onToast(res.message || '已移除远程设备');
     await loadDevices();
   };
 
@@ -329,7 +345,9 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                   setPage(1);
                 }}
                 className={`rounded-lg px-3 py-1 transition-colors ${
-                  filter === f.key ? 'bg-white font-semibold text-blue-700 shadow-xs dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300 dark:shadow-none' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:text-slate-200'
+                  filter === f.key
+                    ? 'bg-white font-semibold text-blue-700 shadow-xs dark:bg-sky-500/20 dark:text-sky-300 dark:shadow-none'
+                    : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                 }`}
               >
                 {f.label}
@@ -574,7 +592,7 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                               onClick={(e) => e.stopPropagation()}
                               className="absolute top-full right-0 z-30 mt-1.5 w-40 overflow-hidden rounded-xl border border-slate-200 bg-white p-1 text-left shadow-2xl dark:border-white/12 dark:bg-[#11192B]"
                             >
-                              {!isSelf && (
+                              {!isSelf && dev.isOnline && (
                                 <>
                                   <button
                                     onClick={() => {
@@ -690,7 +708,9 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                     <button
                       onClick={() => setAddTab('device')}
                       className={`rounded-lg py-1.5 font-medium transition-colors ${
-                        addTab === 'device' ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300 dark:ring-0' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:text-slate-200'
+                        addTab === 'device'
+                          ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:text-sky-300 dark:ring-0'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                       }`}
                     >
                       通过 JubaoDesk ID
@@ -698,7 +718,9 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                     <button
                       onClick={() => setAddTab('group')}
                       className={`rounded-lg py-1.5 font-medium transition-colors ${
-                        addTab === 'group' ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:text-blue-600 dark:text-sky-300 dark:ring-0' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:text-slate-200'
+                        addTab === 'group'
+                          ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-sky-500/20 dark:text-sky-300 dark:ring-0'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                       }`}
                     >
                       新建设备分组
@@ -897,29 +919,34 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
               onClick={(e) => e.stopPropagation()}
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (!oneTimePwd.trim()) {
+                  onToast('请输入对方访问密码后再发起连接');
+                  return;
+                }
                 const target = pwdPromptDevice;
                 setPwdPromptDevice(null);
-                await onConnect(target.remoteId, 'desktop', oneTimePwd, target.name);
+                await onConnect(target.dev.remoteId, target.mode, oneTimePwd.trim(), target.dev.name);
               }}
               className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#11192B] p-6 shadow-2xl"
             >
-              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-white">连接 {pwdPromptDevice.name}</h3>
+              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-white">连接 {pwdPromptDevice.dev.name}</h3>
               <p className="mt-1 text-[12px] text-slate-500 dark:text-slate-400">
-                该设备尚未配置快捷访问固定密码，请输入对方的临时密码：
+                该设备尚未配置快捷访问固定密码，请输入对方的访问密码：
               </p>
               <input
+                required
                 autoFocus
                 type="password"
                 value={oneTimePwd}
                 onChange={(e) => setOneTimePwd(e.target.value)}
-                placeholder="输入对方访问密码（留空则进入窗口输入）"
+                placeholder="请输入对方随机密码或固定密码"
                 className="mt-4 h-10 w-full rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#090E1A] px-3.5 text-[13px] text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-sky-400/60 focus:outline-none"
               />
               <div className="mt-5 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setPwdPromptDevice(null)}
-                  className="rounded-xl border border-slate-200 dark:border-white/10 px-4 py-2 text-[12px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
+                  className="rounded-xl border border-slate-200 dark:border-white/10 px-4 py-2 text-[12px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
                 >
                   取消
                 </button>

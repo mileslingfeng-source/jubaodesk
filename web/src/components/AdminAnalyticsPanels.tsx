@@ -69,6 +69,7 @@ export function GrowthAnalyticsPanel({ api }: { api: ApiFn }) {
               <button
                 key={t.k}
                 onClick={() => {
+                  setRows([]);
                   setSub(t.k as 'visits' | 'downloads' | 'installs');
                   setPage(1);
                 }}
@@ -216,15 +217,46 @@ export function GrowthAnalyticsPanel({ api }: { api: ApiFn }) {
 /** 2. Server NIC Traffic & Per-User Traffic Monitoring */
 export function TrafficMonitorPanel({ api }: { api: ApiFn }) {
   const [data, setData] = useState<any>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    api('/api/v1/admin/traffic/overview').then((res) => {
-      if (res?.host) setData(res);
-    });
+  const loadTraffic = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    const res = await api('/api/v1/admin/traffic/overview');
+    setLoading(false);
+    if (res?.host) {
+      setData(res);
+    } else {
+      setError(res?.message || '无法加载实时网卡与流量数据，请重试');
+    }
   }, [api]);
 
+  useEffect(() => {
+    loadTraffic();
+  }, [loadTraffic]);
+
   if (!data) {
-    return <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-400">正在加载实时网卡与流量数据...</div>;
+    return (
+      <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500">
+        {error ? (
+          <div className="space-y-3">
+            <div className="font-semibold text-rose-600">{error}</div>
+            <button
+              type="button"
+              onClick={loadTraffic}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              重新加载
+            </button>
+          </div>
+        ) : loading ? (
+          '正在加载实时网卡与流量数据...'
+        ) : (
+          '暂无网卡流量数据'
+        )}
+      </div>
+    );
   }
 
   const h = data.host;
@@ -360,42 +392,51 @@ export function SecurityCenterPanel({ api }: { api: ApiFn }) {
     load();
   }, [load]);
 
-  const toggleSetting = async (key: string) => {
-    const next = settings[key] === 'true' ? 'false' : 'true';
-    const res = await api('/api/v1/admin/security/settings', {
-      method: 'PUT',
-      body: JSON.stringify({ [key]: next }),
-    });
-    if (res?.settings) setSettings(res.settings);
-  };
-
   return (
     <div className="space-y-6">
-      {/* Active Shield Matrix */}
+      {/* Edge & Platform Policy Status (Read-Only Indicators — CN IP blocking is permanently disabled per policy) */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         {[
-          { key: 'anti_red_bot_shield', title: '防红 + 反扫铁壁', desc: '拦截微信/QQ/国内爬虫、扫描器与 /.env /.git 探测' },
-          { key: 'cc_rate_limit', title: 'CC 限流 + 防撞库锁', desc: 'Nginx 分层限流 + 登录 10 次错密锁定 15 分钟' },
-          { key: 'block_cn_ip', title: '拒大陆 IP 策略开关', desc: '基于 Cloudflare CF-IPCountry 识别（白名单放行）' },
+          {
+            key: 'anti_red_bot_shield',
+            title: '防红 + 反扫铁壁',
+            desc: '边缘策略状态：拦截微信/QQ/爬虫与 /.env /.git 探测',
+            lockedOff: false,
+          },
+          {
+            key: 'cc_rate_limit',
+            title: 'CC 限流 + 防撞库锁',
+            desc: '边缘策略状态：Nginx 分层限流 + 登录错密自动锁定',
+            lockedOff: false,
+          },
+          {
+            key: 'block_cn_ip',
+            title: '中国大陆 IP 放行保障',
+            desc: '核心策略锁定：永久允许中国大陆 IP 正常访问（禁止误封）',
+            lockedOff: true,
+          },
         ].map((item) => {
-          const on = settings[item.key] === 'true';
+          const on = item.lockedOff ? false : settings[item.key] === 'true';
           return (
             <div key={item.key} className="flex items-start justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
               <div>
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                  <ShieldCheck className={`h-4 w-4 ${on ? 'text-emerald-600' : 'text-slate-400'}`} />
+                  <ShieldCheck className={`h-4 w-4 ${item.lockedOff || on ? 'text-emerald-600' : 'text-slate-400'}`} />
                   {item.title}
                 </div>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">{item.desc}</p>
               </div>
-              <button
-                onClick={() => toggleSetting(item.key)}
-                className={`ml-3 shrink-0 rounded-full px-3 py-1 text-[11px] font-bold transition-colors ${
-                  on ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-500'
+              <span
+                className={`ml-3 shrink-0 rounded-full px-3 py-1 text-[11px] font-bold ${
+                  item.lockedOff
+                    ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                    : on
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-slate-100 text-slate-500'
                 }`}
               >
-                {on ? '已开启' : '已关闭'}
-              </button>
+                {item.lockedOff ? '全量放行' : on ? '边缘已开启' : '边缘未开启'}
+              </span>
             </div>
           );
         })}

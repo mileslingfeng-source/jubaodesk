@@ -1,5 +1,5 @@
 export const API_BASE = 'https://desk.agentsai.top';
-export const APP_VERSION = '1.8.3';
+export const APP_VERSION = '1.8.4';
 
 function friendlyError(status: number): string {
   if (status === 401) return '登录状态已失效或密码错误';
@@ -11,7 +11,12 @@ function friendlyError(status: number): string {
 
 function sanitizeMessage(msg: unknown, status: number): string {
   const s = typeof msg === 'string' ? msg.trim() : '';
-  if (!s || /<\/?(?:html|head|body|title|h1|div|script)\b|<!doctype|nginx|cloudflare/i.test(s)) {
+  if (
+    !s ||
+    /<\/?(?:html|head|body|title|h1|div|script)\b|<!doctype|nginx|cloudflare|\bat\s+\S+\s*\(|\.(?:mjs|js|ts):\d+|\b(?:\d{1,3}\.){3}\d{1,3}\b/i.test(
+      s
+    )
+  ) {
     return friendlyError(status);
   }
   return s;
@@ -60,11 +65,14 @@ export async function apiRequest<T = Record<string, unknown>>(
   if (token) headers.Authorization = `Bearer ${token}`;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
 
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method: opts.method || 'GET',
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal,
     });
     const raw = await res.text();
     let parsed: Record<string, unknown> = {};
@@ -77,7 +85,16 @@ export async function apiRequest<T = Record<string, unknown>>(
       parsed.message = sanitizeMessage(parsed.message, res.status);
     }
     return { ok: res.ok, status: res.status, data: parsed as T & { message?: string } };
-  } catch {
-    return { ok: false, status: 0, data: { message: '网络连接失败，请检查移动网络或 Wi-Fi' } as T & { message?: string } };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      data: {
+        message: isAbort ? '网络请求超时，请检查网络后重试' : '网络连接失败，请检查移动网络或 Wi-Fi',
+      } as T & { message?: string },
+    };
+  } finally {
+    window.clearTimeout(timer);
   }
 }

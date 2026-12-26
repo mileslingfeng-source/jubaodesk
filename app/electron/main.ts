@@ -98,7 +98,7 @@ function openSessionHud(session: ActiveHudSession): void {
   });
 
   if (!process.env.VITE_DEV_SERVER_URL) {
-    mainWindow.webContents.on('before-input-event', (event, input) => {
+    hudWindow.webContents.on('before-input-event', (event, input) => {
       const key = (input.key || '').toLowerCase();
       if (
         key === 'f12' ||
@@ -107,8 +107,8 @@ function openSessionHud(session: ActiveHudSession): void {
         event.preventDefault();
       }
     });
-    mainWindow.webContents.on('devtools-opened', () => {
-      mainWindow?.webContents.closeDevTools();
+    hudWindow.webContents.on('devtools-opened', () => {
+      hudWindow?.webContents.closeDevTools();
     });
   }
   hudWindow.setAlwaysOnTop(true, 'screen-saver');
@@ -183,11 +183,14 @@ function setupTray(): void {
         ? recent.map((h) => ({
             label: `${h.alias || h.id} (${h.id})`,
             click: async () => {
-              const savedPwd = await resolveSavedQuickPassword(h.id);
-              if (savedPwd) {
-                launchRemoteSession(h.id, h.mode || 'desktop', savedPwd, h.alias, id);
-              } else {
+              const res = await connectRemoteSession({
+                id: h.id,
+                mode: h.mode || 'desktop',
+                alias: h.alias,
+              });
+              if (!res.ok) {
                 showMainWindow();
+                mainWindow?.webContents.send('app:toast', res.error || '请先输入访问密码后再连接');
               }
             },
           }))
@@ -228,6 +231,15 @@ function setupTray(): void {
   rebuildMenu();
 }
 
+function isAuthExpired(res: { status: number; data?: unknown }): boolean {
+  if (res.status === 401) return true;
+  if (res.status === 403) {
+    const code = (res.data as { code?: string } | undefined)?.code;
+    return code === 'ACCOUNT_DISABLED';
+  }
+  return false;
+}
+
 function clearStaleAuth(): void {
   const store = loadStore();
   if (store.authToken || store.authUser) {
@@ -235,6 +247,77 @@ function clearStaleAuth(): void {
     delete store.authUser;
     saveStore(store);
   }
+}
+
+async function rotateRandomPasswordIfNeeded(): Promise<void> {
+  try {
+    const curStore = loadStore();
+    const prefs = getPreferences(curStore);
+    if (prefs.refreshPwdAfterSession && (!curStore.quickAccessEnabled || !curStore.fixedPassword)) {
+      const nextPwd = generateRandomPassword(prefs.randomPasswordLength);
+      const sync = await applyEnginePassword(nextPwd);
+      if (sync.ok) {
+        curStore.tempPassword = nextPwd;
+        saveStore(curStore);
+        sendDeviceHeartbeat().catch(() => {});
+        mainWindow?.webContents.send('engine:password-rotated', nextPwd);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function connectRemoteSession(payload: {
+  id: string;
+  mode: 'desktop' | 'file' | 'view';
+  password?: string;
+  alias?: string;
+}): Promise<{ ok: boolean; needPassword?: boolean; error?: string; pid?: number; history: ReturnType<typeof loadStore>['history'] }> {
+  const localId = await getDeviceId();
+  const cleanId = payload.id.replace(/\D/g, '');
+  if (cleanId.length < 6) {
+    return { ok: false, error: '请输入有效的对方设备 ID', history: loadStore().history };
+  }
+  if (localId && cleanId === localId) {
+    return {
+      ok: false,
+      error: '不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接此主机）',
+      history: loadStore().history,
+    };
+  }
+  let pwd = String(payload.password || '').trim();
+  if (!pwd) {
+    pwd = await resolveSavedQuickPassword(cleanId);
+  }
+  if (!pwd) {
+    return { ok: false, needPassword: true, error: '该设备未配置快捷密码，请输入访问密码', history: loadStore().history };
+  }
+
+  // Pre-connect password verification: validate BEFORE opening any remote control window
+  try {
+    const check = await backendFetch<{ ok?: boolean; verified?: boolean | null; message?: string }>(
+      '/api/v1/devices/verify-password',
+      {
+        method: 'POST',
+        body: { remoteId: cleanId, passwordHash: hashDevicePassword(cleanId, pwd) },
+      }
+    );
+    if (check.status === 429 || check.data?.verified === false) {
+      return {
+        ok: false,
+        error: check.data?.message || (check.status === 429 ? '密码尝试过于频繁，请稍后再试' : '访问密码错误，请核对对方密码后重试'),
+        history: loadStore().history,
+      };
+    }
+  } catch {
+    // non-fatal network fallback
+  }
+
+  // Outgoing controller side NEVER opens the floating HUD (HUD is controlled-side only)
+  const res = launchRemoteSession(payload.id, payload.mode, pwd, payload.alias, localId);
+  if (res.ok && rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
+  return { ...res, history: loadStore().history };
 }
 
 async function syncSelfDeviceToCloud(token: string, syncQuickPassword = false): Promise<void> {
@@ -351,6 +434,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
+        version: app.getVersion() || '1.8.4',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -438,15 +522,17 @@ function pollIncomingRemoteSession(): void {
             pid: cmPid,
           });
         }
-      } else if (activeHudSession) {
+      } else if (activeHudSession && !mobileSessionActive) {
         closeSessionHud();
+        rotateRandomPasswordIfNeeded().catch(() => {});
       }
     }
   );
 }
 
 app.whenReady().then(async () => {
-  desktopTelemetry.init(app.getVersion() || '1.8.3');
+  const initPrefs = getPreferences();
+  desktopTelemetry.init(app.getVersion() || '1.8.4', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -465,7 +551,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.3',
+    getAppVersion: () => app.getVersion() || '1.8.4',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -478,6 +564,7 @@ app.whenReady().then(async () => {
     onSessionEnd: () => {
       mobileSessionActive = false;
       closeSessionHud();
+      rotateRandomPasswordIfNeeded().catch(() => {});
     },
   });
   mobileHost.start();
@@ -485,6 +572,7 @@ app.whenReady().then(async () => {
   // Instant reconnect & heartbeat after Windows sleep/hibernation or screen unlock
   const onPowerWake = () => {
     sendDeviceHeartbeat();
+    mobileHost?.reconnectNow();
     const s = loadStore();
     if (s.authToken) syncSelfDeviceToCloud(s.authToken, false).catch(() => {});
   };
@@ -498,6 +586,10 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
   if (mobileHost) {
     mobileHost.stop();
     mobileHost = null;
@@ -507,6 +599,7 @@ app.on('before-quit', () => {
     incomingPollTimer = null;
   }
   closeSessionHud();
+  desktopTelemetry.flush(true).catch(() => {});
 });
 
 app.on('window-all-closed', () => {
@@ -559,13 +652,16 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.3',
+    version: app.getVersion() || '1.8.4',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
 });
 ipcMain.handle('app:update-settings', (_e, patch: Partial<AppPreferences>) => {
   const preferences = updatePreferences(patch || {});
+  if (patch && 'telemetryOptIn' in patch) {
+    desktopTelemetry.setEnabled(preferences.telemetryOptIn);
+  }
   return { ok: true, preferences };
 });
 ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
@@ -573,7 +669,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.3';
+  const currentVersion = app.getVersion() || '1.8.4';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -618,10 +714,10 @@ ipcMain.handle('app:bootstrap', async () => {
   let authUser = store.authUser || null;
   let sessionExpired = false;
   if (store.authToken) {
-    const check = await backendFetch<{ user?: PersistedUser }>('/api/v1/auth/me?page=1&pageSize=1', {
+    const check = await backendFetch<{ user?: PersistedUser; code?: string }>('/api/v1/auth/me?page=1&pageSize=1', {
       token: store.authToken,
     });
-    if (check.status === 401 || check.status === 403) {
+    if (isAuthExpired(check)) {
       clearStaleAuth();
       authUser = null;
       sessionExpired = true;
@@ -658,16 +754,19 @@ ipcMain.handle('engine:refresh-password', async () => {
   const store = loadStore();
   const prefs = getPreferences(store);
   const nextPwd = generateRandomPassword(prefs.randomPasswordLength);
-  store.tempPassword = nextPwd;
-  saveStore(store);
   if (!store.quickAccessEnabled || !store.fixedPassword) {
     const sync = await applyEnginePassword(nextPwd);
     if (!sync.ok) {
-      return { tempPassword: store.tempPassword, error: sync.error };
+      return { ok: false, tempPassword: store.tempPassword, error: sync.error || '刷新随机密码失败，请稍后重试' };
     }
+    store.tempPassword = nextPwd;
+    saveStore(store);
     sendDeviceHeartbeat().catch(() => {});
+  } else {
+    store.tempPassword = nextPwd;
+    saveStore(store);
   }
-  return { tempPassword: store.tempPassword };
+  return { ok: true, tempPassword: store.tempPassword };
 });
 
 ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPassword: string) => {
@@ -696,61 +795,7 @@ ipcMain.handle('engine:set-quick-access', async (_e, enabled: boolean, fixedPass
 });
 
 ipcMain.handle('engine:connect', async (_e, payload: { id: string; mode: 'desktop' | 'file' | 'view'; password?: string; alias?: string }) => {
-  const localId = await getDeviceId();
-  const cleanId = payload.id.replace(/\D/g, '');
-  if (cleanId.length < 6) {
-    return { ok: false, error: '请输入有效的对方设备 ID', history: loadStore().history };
-  }
-  if (localId && cleanId === localId) {
-    return {
-      ok: false,
-      error: '不能远程控制本机自己（请在其他电脑登录同一账号或使用其他设备连接此主机）',
-      history: loadStore().history,
-    };
-  }
-  let pwd = String(payload.password || '').trim();
-  if (!pwd) {
-    pwd = await resolveSavedQuickPassword(cleanId);
-  }
-  if (!pwd) {
-    return { ok: false, needPassword: true, error: '该设备未配置快捷密码，请输入访问密码', history: loadStore().history };
-  }
-
-  // Pre-connect password verification: validate BEFORE opening any remote control window
-  try {
-    const check = await backendFetch<{ ok?: boolean; verified?: boolean | null; message?: string }>(
-      '/api/v1/devices/verify-password',
-      {
-        method: 'POST',
-        body: { remoteId: cleanId, passwordHash: hashDevicePassword(cleanId, pwd) },
-      }
-    );
-    if (check.ok && check.data.verified === false) {
-      return {
-        ok: false,
-        error: check.data.message || '访问密码错误，请核对对方密码后重试',
-        history: loadStore().history,
-      };
-    }
-  } catch {
-    // non-fatal network fallback
-  }
-
-  // Outgoing controller side NEVER opens the floating HUD (HUD is controlled-side only)
-  const res = launchRemoteSession(payload.id, payload.mode, pwd, payload.alias, localId, async () => {
-    const curStore = loadStore();
-    const prefs = getPreferences(curStore);
-    if (prefs.refreshPwdAfterSession && (!curStore.quickAccessEnabled || !curStore.fixedPassword)) {
-      const nextPwd = generateRandomPassword(prefs.randomPasswordLength);
-      curStore.tempPassword = nextPwd;
-      saveStore(curStore);
-      await applyEnginePassword(nextPwd).catch(() => {});
-      sendDeviceHeartbeat().catch(() => {});
-      mainWindow?.webContents.send('engine:password-rotated', nextPwd);
-    }
-  });
-  if (res.ok && rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
-  return { ...res, history: loadStore().history };
+  return connectRemoteSession(payload);
 });
 
 ipcMain.handle('hud:get-state', () => {
@@ -787,6 +832,7 @@ ipcMain.handle('hud:disconnect', () => {
       // already exited
     }
   }
+  rotateRandomPasswordIfNeeded().catch(() => {});
   return true;
 });
 
@@ -868,7 +914,7 @@ ipcMain.handle('auth:change-password', async (_e, payload: { oldPassword: string
     token: store.authToken,
     body: payload,
   });
-  if (res.status === 401 || res.status === 403) {
+  if (isAuthExpired(res)) {
     clearStaleAuth();
     return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
   }
@@ -894,7 +940,7 @@ ipcMain.handle('auth:me', async (_e, opts?: { page?: number; pageSize?: number; 
   }>(`/api/v1/auth/me?${qs.toString()}`, {
     token: store.authToken,
   });
-  if (res.status === 401 || res.status === 403) {
+  if (isAuthExpired(res)) {
     clearStaleAuth();
     return { ok: false, unauthorized: true, user: null, recentLogins: [], pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 } };
   }
@@ -911,7 +957,12 @@ ipcMain.handle('auth:me', async (_e, opts?: { page?: number; pageSize?: number; 
   return { ok: false, user: store.authUser || null, recentLogins: [], pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 } };
 });
 
-ipcMain.handle('auth:logout', () => {
+ipcMain.handle('auth:logout', async () => {
+  const token = loadStore().authToken;
+  if (token) {
+    await backendFetch('/api/v1/auth/logout', { method: 'POST', token }).catch(() => {});
+  }
+  lastCloudDevicesCache = null;
   clearStaleAuth();
   return { ok: true };
 });
@@ -920,7 +971,7 @@ ipcMain.handle('auth:sessions', async () => {
   const store = loadStore();
   if (!store.authToken) return { ok: false, unauthorized: true, sessions: [] };
   const res = await backendFetch<{ sessions?: unknown[] }>('/api/v1/auth/sessions', { token: store.authToken });
-  if (res.status === 401 || res.status === 403) {
+  if (isAuthExpired(res)) {
     clearStaleAuth();
     return { ok: false, unauthorized: true, sessions: [] };
   }
@@ -934,7 +985,7 @@ ipcMain.handle('auth:revoke-session', async (_e, sessionId: number) => {
     `/api/v1/auth/sessions/${sessionId}`,
     { method: 'DELETE', token: store.authToken }
   );
-  if (res.status === 401 || res.status === 403) {
+  if (isAuthExpired(res)) {
     clearStaleAuth();
     return { ok: false, unauthorized: true };
   }
@@ -957,7 +1008,7 @@ ipcMain.handle('sessions:me', async (_e, opts?: { page?: number; pageSize?: numb
     sessions?: unknown[];
     pagination?: { page: number; pageSize: number; total: number; totalPages: number };
   }>(`/api/v1/sessions/me?${qs.toString()}`, { token: store.authToken });
-  if (res.status === 401 || res.status === 403) {
+  if (isAuthExpired(res)) {
     clearStaleAuth();
     return { ok: false, unauthorized: true, sessions: [], pagination: { page: 1, pageSize: 10, total: 0, totalPages: 1 } };
   }
@@ -998,7 +1049,7 @@ ipcMain.handle(
         message?: string;
       }>(`/api/v1/devices?${qs.toString()}`, { token: store.authToken });
 
-      if (res.status === 401 || res.status === 403) {
+      if (isAuthExpired(res)) {
         lastCloudDevicesCache = null;
         clearStaleAuth();
         return {
@@ -1081,7 +1132,7 @@ ipcMain.handle(
         token: store.authToken,
         body: payload as Record<string, unknown>,
       });
-      if (res.status === 401 || res.status === 403) {
+      if (isAuthExpired(res)) {
         clearStaleAuth();
         return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录账号' };
       }
@@ -1112,7 +1163,7 @@ ipcMain.handle(
       hasQuickAccess: Boolean(payload.quickPassword && payload.quickPassword.trim()),
       description: payload.description || '',
       osName: 'Windows',
-      isOnline: true,
+      isOnline: false,
       lastSeenAt: new Date().toISOString(),
     });
     saveStore(store);
@@ -1128,13 +1179,17 @@ ipcMain.handle(
     payload: { name?: string; groupId?: number | null; groupName?: string; quickPassword?: string; description?: string; isFavorite?: boolean }
   ) => {
     const store = loadStore();
-    if (store.authToken && typeof id === 'number') {
-      const res = await backendFetch<{ ok?: boolean; message?: string }>(`/api/v1/devices/${id}`, {
+    if (store.authToken) {
+      const numId = Number(id);
+      if (!Number.isInteger(numId) || numId <= 0) {
+        return { ok: false, message: '无效的设备 ID' };
+      }
+      const res = await backendFetch<{ ok?: boolean; message?: string }>(`/api/v1/devices/${numId}`, {
         method: 'PUT',
         token: store.authToken,
         body: payload as Record<string, unknown>,
       });
-      if (res.status === 401 || res.status === 403) {
+      if (isAuthExpired(res)) {
         clearStaleAuth();
         return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
       }
@@ -1170,7 +1225,7 @@ ipcMain.handle(
         token: store.authToken,
         body: { action: payload.action, ids: numIds, groupId: payload.groupId, groupName: payload.groupName },
       });
-      if (res.status === 401 || res.status === 403) {
+      if (isAuthExpired(res)) {
         clearStaleAuth();
         return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
       }
@@ -1200,17 +1255,24 @@ ipcMain.handle(
 
 ipcMain.handle('devices:delete', async (_e, id: number | string) => {
   const store = loadStore();
-  if (store.authToken && typeof id === 'number') {
-    const res = await backendFetch(`/api/v1/devices/${id}`, { method: 'DELETE', token: store.authToken });
-    if (res.status === 401 || res.status === 403) {
-      clearStaleAuth();
-      return { ok: false, unauthorized: true };
+  if (store.authToken) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) {
+      return { ok: false, message: '无效的设备 ID' };
     }
-    return { ok: true };
+    const res = await backendFetch<{ ok?: boolean; message?: string }>(`/api/v1/devices/${numId}`, {
+      method: 'DELETE',
+      token: store.authToken,
+    });
+    if (isAuthExpired(res)) {
+      clearStaleAuth();
+      return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
+    }
+    return { ok: res.ok, message: res.ok ? '已移除远程设备' : res.data?.message || '删除设备失败，请稍后重试' };
   }
   store.localDevices = store.localDevices.filter((d) => d.id !== id);
   saveStore(store);
-  return { ok: true };
+  return { ok: true, message: '已移除远程设备' };
 });
 
 ipcMain.handle('groups:add', async (_e, name: string) => {
@@ -1223,7 +1285,7 @@ ipcMain.handle('groups:add', async (_e, name: string) => {
       token: store.authToken,
       body: { name: clean },
     });
-    if (res.status === 401 || res.status === 403) {
+    if (isAuthExpired(res)) {
       clearStaleAuth();
       return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
     }
@@ -1246,7 +1308,7 @@ ipcMain.handle('groups:rename', async (_e, id: number, name: string, oldName?: s
       token: store.authToken,
       body: { name: clean },
     });
-    if (res.status === 401 || res.status === 403) {
+    if (isAuthExpired(res)) {
       clearStaleAuth();
       return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
     }
@@ -1269,7 +1331,7 @@ ipcMain.handle('groups:delete', async (_e, id: number, name?: string) => {
       method: 'DELETE',
       token: store.authToken,
     });
-    if (res.status === 401 || res.status === 403) {
+    if (isAuthExpired(res)) {
       clearStaleAuth();
       return { ok: false, unauthorized: true, message: '登录会话已失效，请重新登录' };
     }

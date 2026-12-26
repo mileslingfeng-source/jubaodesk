@@ -4,7 +4,28 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
-## [v1.8.2 + AI Guardian LLM] — 2026-12-25 (Current Production)
+## [v1.8.4] — 2026-12-26 (Release Candidate)
+
+### Security & Backend (`backend/`)
+- **Telemetry LFI/OOM & Secret Sanitization**: Restricted local code snippet extraction strictly to `jubaodesk-backend` within `backend/` (`fs.realpathSync`, `.mjs/.js`, `<= 512 KB`, sanitized output); added `hostsecret`/`ticket` redaction to `telemetry-core.mjs`.
+- **Trusted Proxy IP & Auth Session Revocation**: Unified `getClientIp` (trust proxy headers only from loopback, gate `cf-connecting-ip` behind `TRUST_CF_HEADER`); upgraded `getAuthUser` to fail-closed (`jti` + `token_version`); added `POST /api/v1/auth/logout`; revoked all user sessions on password reset/account disable; unified `reset-password` invalid email/code to `400 INVALID_CODE`; extended revoked session retention to 15 days.
+- **IDOR, Heartbeat/WSS Spoofing & Resilience**: Enforced `device_groups.user_id` ownership across `POST/PUT/batch` device endpoints; hardened `/api/v1/devices/heartbeat` and `verifyHostAuth` against host spoofing; locked WSS session `mode` to server-issued `rec.mode`; added `MAX_FRAME_BYTES` / gzip output cap / bounded caches / `rowid` DB inspector with secret masking / sanitized 5xx errors; added `backend/security.test.mjs` (14/14 backend tests passing).
+
+### Mobile Immersive Remote & UX (`mobile/`)
+- **Immersive Full-Screen Remote (`MobileRemoteSession.tsx`)**: Removed permanent top/bottom bars, integrated `@capacitor/status-bar` & `@capacitor/screen-orientation` one-tap landscape/portrait toggle, added draggable auto-snapping translucent FAB with expandable control drawer, 1.0x–4.0x pinch-zoom/pan/edge-auto-pan/two-finger-tap-right-click gesture state machine, and seamless quality switching via fresh ticket reconnect.
+- **Auth & Device Sync Hardening**: Preserved refreshed JWT after password change (`handleChangePassword`), lifted device/session pagination limits (`pageSize=100/50`), cleared sensitive state on `401` with `authEpochRef` anti-race guard, surfaced `mobileReady` badge, added 15s `AbortController` timeout, Android hardware back-button handling, and disabled `allowMixedContent` / `cleartext`.
+
+### Desktop Client (`app/`)
+- **Controlled-Side HUD & Pre-Connect Safety**: Fixed `openSessionHud` binding to `hudWindow.webContents` and stopped polling from killing mobile-controlled HUD; unified tray recent-connect through `connectRemoteSession` with `429` rate-limit blocking; stopped non-auth WAF/CDN `403` responses from logging users out; wired `refreshPwdAfterSession` to controlled-side session end hooks.
+- **Stability & Anti-Leakage**: Sanitized engine error strings and RunAs arguments; removed hardcoded fallback device ID; atomic `saveStore` temp files + `safeStorage` preservation; added `powerMonitor` wake `mobileHost.reconnectNow()` + WS keepalive/frame caps; enabled `minify` + `drop: ['console', 'debugger']` in `build-electron.mjs`; fixed dark-mode button contrast and telemetry opt-in/domain-first routing.
+
+### Web Portal, Admin Console & CI/CD (`web/`, `.github/`, `scripts/`)
+- **Admin Isolation & Stability**: Lazy-loaded `AdminPortal` into an independent async chunk and stripped `location.hash` from telemetry; fixed `AdminPagination` / `AiGuardianPanel` crash & chat history duplication; locked `block_cn_ip` as read-only "中国大陆 IP 全量放行"; added 300ms debounced per-tab admin loading, custom confirmation modals, logout revocation, and `SiteHeader` logged-in state.
+- **CI/CD & Packaging Discipline**: Removed hardcoded secret literals from `ci.yml` in favor of generic secret regexes covering `mobile/src`, added full backend tests + 3-platform `tsc --noEmit` + zero-`.map` assertions; synced Android/iOS workflow versions automatically from `mobile/package.json`; hardened `scripts/bump_version.ps1` and `scripts/release_gate.ps1`.
+
+---
+
+## [v1.8.2 + AI Guardian LLM] — 2026-12-25
 
 ### Added
 - **24/7 AI Security & Ops Guardian Agent (`backend/ai-guardian.mjs`)**:

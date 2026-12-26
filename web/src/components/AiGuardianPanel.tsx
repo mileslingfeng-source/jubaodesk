@@ -134,12 +134,20 @@ interface ChatMessage {
   meta?: string;
 }
 
-export function AiGuardianPanel({ token }: { token: string }) {
+export function AiGuardianPanel({
+  token,
+  onUnauthorized,
+}: {
+  token: string;
+  onUnauthorized?: () => void;
+}) {
   const [subTab, setSubTab] = useState<SubTab>('audit');
   const [snap, setSnap] = useState<GuardianSnapshot | null>(null);
   const [bans, setBans] = useState<BanRow[]>([]);
+  const [bansPageSize, setBansPageSize] = useState(15);
   const [bansPage, setBansPage] = useState<AdminPaginationMeta>({ page: 1, pageSize: 15, total: 0, totalPages: 1 });
   const [actions, setActions] = useState<ActionRow[]>([]);
+  const [actionsPageSize, setActionsPageSize] = useState(15);
   const [actionsPage, setActionsPage] = useState<AdminPaginationMeta>({ page: 1, pageSize: 15, total: 0, totalPages: 1 });
   const [busy, setBusy] = useState<string>('');
   const [toast, setToast] = useState<string>('');
@@ -149,6 +157,7 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const [banIpInput, setBanIpInput] = useState('');
   const [banReasonInput, setBanReasonInput] = useState('异常探测/恶意刷接口');
   const [banDurationInput, setBanDurationInput] = useState('120');
+  const [banModalError, setBanModalError] = useState('');
 
   // Policy draft
   const [cfgDraft, setCfgDraft] = useState<GuardianConfig | null>(null);
@@ -163,48 +172,77 @@ export function AiGuardianPanel({ token }: { token: string }) {
   ]);
   const [chatInput, setChatInput] = useState('');
 
-  const authHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-
-  const flash = (msg: string) => {
+  const flash = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(''), 3200);
-  };
+    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 3200);
+  }, []);
 
-  const loadStatus = useCallback(async () => {
-    const r = await fetch('/api/v1/admin/guardian/status', { headers: { Authorization: `Bearer ${token}` } });
-    if (r.ok) {
-      const data = (await r.json()) as GuardianSnapshot;
-      setSnap(data);
-      setCfgDraft((prev) => prev || data.config);
-    }
-  }, [token]);
-
-  const loadBans = useCallback(
-    async (page = 1) => {
-      const r = await fetch(`/api/v1/admin/guardian/bans?page=${page}&pageSize=15`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (r.ok) {
-        const d = await r.json();
-        setBans(d.bans || []);
-        if (d.pagination) setBansPage(d.pagination);
+  const guardianFetch = useCallback(
+    async <T = Record<string, any>>(url: string, init: RequestInit = {}): Promise<{ ok: boolean; status: number; data: T }> => {
+      try {
+        const r = await fetch(url, {
+          ...init,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+            ...(init.headers || {}),
+          },
+        });
+        if (r.status === 401) {
+          onUnauthorized?.();
+          return { ok: false, status: 401, data: { message: '管理员会话已失效，请重新登录' } as T };
+        }
+        const raw = await r.text();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          parsed = {};
+        }
+        return { ok: r.ok, status: r.status, data: parsed as T };
+      } catch {
+        return { ok: false, status: 0, data: { message: '网络请求失败，请检查网络连接' } as T };
       }
     },
-    [token]
+    [token, onUnauthorized]
+  );
+
+  const loadStatus = useCallback(async () => {
+    const res = await guardianFetch<GuardianSnapshot>('/api/v1/admin/guardian/status');
+    if (res.ok && res.data?.config) {
+      setSnap(res.data);
+      setCfgDraft((prev) => prev || res.data.config);
+    }
+  }, [guardianFetch]);
+
+  const loadBans = useCallback(
+    async (page = 1, size = bansPageSize) => {
+      const res = await guardianFetch<{ bans?: BanRow[]; pagination?: AdminPaginationMeta; message?: string }>(
+        `/api/v1/admin/guardian/bans?page=${page}&pageSize=${size}`
+      );
+      if (res.ok) {
+        setBans(res.data.bans || []);
+        if (res.data.pagination) setBansPage(res.data.pagination);
+      } else if (res.status !== 401) {
+        flash(res.data.message || '加载封禁列表失败');
+      }
+    },
+    [guardianFetch, bansPageSize, flash]
   );
 
   const loadActions = useCallback(
-    async (page = 1) => {
-      const r = await fetch(`/api/v1/admin/guardian/actions?page=${page}&pageSize=15`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (r.ok) {
-        const d = await r.json();
-        setActions(d.actions || []);
-        if (d.pagination) setActionsPage(d.pagination);
+    async (page = 1, size = actionsPageSize) => {
+      const res = await guardianFetch<{ actions?: ActionRow[]; pagination?: AdminPaginationMeta; message?: string }>(
+        `/api/v1/admin/guardian/actions?page=${page}&pageSize=${size}`
+      );
+      if (res.ok) {
+        setActions(res.data.actions || []);
+        if (res.data.pagination) setActionsPage(res.data.pagination);
+      } else if (res.status !== 401) {
+        flash(res.data.message || '加载处置记录失败');
       }
     },
-    [token]
+    [guardianFetch, actionsPageSize, flash]
   );
 
   useEffect(() => {
@@ -220,14 +258,16 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const handleAiAnalyze = async () => {
     setBusy('llm');
     try {
-      const r = await fetch('/api/v1/admin/guardian/ai-analyze', { method: 'POST', headers: authHeaders });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok && d.snapshot) {
-        setSnap(d.snapshot);
+      const res = await guardianFetch<{ snapshot?: GuardianSnapshot; llmReport?: { provider?: string; latencyMs?: number }; message?: string }>(
+        '/api/v1/admin/guardian/ai-analyze',
+        { method: 'POST' }
+      );
+      if (res.ok && res.data.snapshot) {
+        setSnap(res.data.snapshot);
         loadActions(1);
-        flash(`AI 深度研判完成（${d.llmReport?.provider || 'LLM'} · ${d.llmReport?.latencyMs || 0}ms）`);
+        flash(`AI 深度研判完成（${res.data.llmReport?.provider || 'LLM'} · ${res.data.llmReport?.latencyMs || 0}ms）`);
       } else {
-        flash(d.message || 'AI 深度研判暂时不可用');
+        flash(res.data.message || 'AI 深度研判暂时不可用');
       }
     } finally {
       setBusy('');
@@ -237,30 +277,31 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const handleSendChat = async (customPrompt?: string) => {
     const q = (customPrompt !== undefined ? customPrompt : chatInput).trim();
     if (!q || busy === 'chat') return;
-    const nextHistory = [...chatMsgs, { role: 'user' as const, content: q }];
-    setChatMsgs(nextHistory);
+    const priorHistory = chatMsgs.slice(-6).map((m) => ({ role: m.role, content: m.content }));
+    setChatMsgs((prev) => [...prev, { role: 'user', content: q }]);
     setChatInput('');
     setBusy('chat');
     try {
-      const r = await fetch('/api/v1/admin/guardian/chat', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({
-          message: q,
-          history: nextHistory.slice(-6).map((m) => ({ role: m.role, content: m.content })),
-        }),
-      });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok && d.reply) {
+      const res = await guardianFetch<{ reply?: string; provider?: string; model?: string; latencyMs?: number; message?: string }>(
+        '/api/v1/admin/guardian/chat',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            message: q,
+            history: priorHistory,
+          }),
+        }
+      );
+      if (res.ok && res.data.reply) {
         setChatMsgs((prev) => [
           ...prev,
-          { role: 'assistant', content: d.reply, meta: `${d.provider} (${d.model}) · ${d.latencyMs}ms` },
+          { role: 'assistant', content: res.data.reply!, meta: `${res.data.provider} (${res.data.model}) · ${res.data.latencyMs}ms` },
         ]);
         loadActions(1);
       } else {
         setChatMsgs((prev) => [
           ...prev,
-          { role: 'assistant', content: d.message || '调用大模型失败，请稍后重试', meta: '异常' },
+          { role: 'assistant', content: res.data.message || '调用大模型失败，请稍后重试', meta: '异常' },
         ]);
       }
     } finally {
@@ -271,12 +312,15 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const handleScan = async () => {
     setBusy('scan');
     try {
-      const r = await fetch('/api/v1/admin/guardian/scan', { method: 'POST', headers: authHeaders });
-      if (r.ok) {
-        const d = await r.json();
-        if (d.snapshot) setSnap(d.snapshot);
+      const res = await guardianFetch<{ snapshot?: GuardianSnapshot; message?: string }>('/api/v1/admin/guardian/scan', {
+        method: 'POST',
+      });
+      if (res.ok) {
+        if (res.data.snapshot) setSnap(res.data.snapshot);
         loadActions(1);
         flash('AI 守护深度安全审计已完成');
+      } else {
+        flash(res.data.message || '安全巡检执行失败');
       }
     } finally {
       setBusy('');
@@ -286,13 +330,16 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const handleHeal = async () => {
     setBusy('heal');
     try {
-      const r = await fetch('/api/v1/admin/guardian/heal', { method: 'POST', headers: authHeaders });
-      if (r.ok) {
-        const d = await r.json();
+      const res = await guardianFetch<{ heal?: { summary?: string }; message?: string }>('/api/v1/admin/guardian/heal', {
+        method: 'POST',
+      });
+      if (res.ok) {
         await loadStatus();
         await loadBans(1);
         await loadActions(1);
-        flash(`系统自愈完成：${d.heal?.summary || '已优化'}`);
+        flash(`系统自愈完成：${res.data.heal?.summary || '已优化'}`);
+      } else {
+        flash(res.data.message || '系统自愈执行失败');
       }
     } finally {
       setBusy('');
@@ -304,17 +351,17 @@ export function AiGuardianPanel({ token }: { token: string }) {
     setBusy('defense');
     try {
       const nextVal = !snap.config.highDefenseMode;
-      const r = await fetch('/api/v1/admin/guardian/config', {
+      const res = await guardianFetch<{ config?: GuardianConfig; message?: string }>('/api/v1/admin/guardian/config', {
         method: 'PUT',
-        headers: authHeaders,
         body: JSON.stringify({ highDefenseMode: nextVal }),
       });
-      if (r.ok) {
-        const d = await r.json();
-        setCfgDraft(d.config);
+      if (res.ok && res.data.config) {
+        setCfgDraft(res.data.config);
         await loadStatus();
         await loadActions(1);
         flash(nextVal ? '已切换至【紧急高防模式】（限流减半、封禁阈值收紧）' : '已恢复标准防护模式');
+      } else {
+        flash(res.data.message || '切换防护模式失败');
       }
     } finally {
       setBusy('');
@@ -326,17 +373,17 @@ export function AiGuardianPanel({ token }: { token: string }) {
     if (!cfgDraft) return;
     setBusy('policy');
     try {
-      const r = await fetch('/api/v1/admin/guardian/config', {
+      const res = await guardianFetch<{ config?: GuardianConfig; message?: string }>('/api/v1/admin/guardian/config', {
         method: 'PUT',
-        headers: authHeaders,
         body: JSON.stringify(cfgDraft),
       });
-      if (r.ok) {
-        const d = await r.json();
-        setCfgDraft(d.config);
+      if (res.ok && res.data.config) {
+        setCfgDraft(res.data.config);
         await loadStatus();
         await loadActions(1);
         flash('AI 守护策略已保存并实时生效');
+      } else {
+        flash(res.data.message || '保存策略失败，请重试');
       }
     } finally {
       setBusy('');
@@ -346,27 +393,28 @@ export function AiGuardianPanel({ token }: { token: string }) {
   const handleManualBan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!banIpInput.trim()) return;
+    setBanModalError('');
     setBusy('ban');
     try {
-      const r = await fetch('/api/v1/admin/guardian/bans', {
+      const targetIp = banIpInput.trim();
+      const res = await guardianFetch<{ message?: string }>('/api/v1/admin/guardian/bans', {
         method: 'POST',
-        headers: authHeaders,
         body: JSON.stringify({
-          ip: banIpInput.trim(),
+          ip: targetIp,
           reason: banReasonInput.trim() || '管理员手动封禁',
           durationMin: Number(banDurationInput) || 120,
         }),
       });
-      const d = await r.json().catch(() => ({}));
-      if (r.ok) {
+      if (res.ok) {
         setShowBanModal(false);
         setBanIpInput('');
+        setBanModalError('');
         await loadBans(1);
         await loadStatus();
         await loadActions(1);
-        flash(`已立即封禁 IP ${banIpInput.trim()}`);
+        flash(`已立即封禁 IP ${targetIp}`);
       } else {
-        flash(d.message || '封禁失败');
+        setBanModalError(res.data.message || '封禁失败，请核对 IP 格式');
       }
     } finally {
       setBusy('');
@@ -374,15 +422,16 @@ export function AiGuardianPanel({ token }: { token: string }) {
   };
 
   const handleUnban = async (ip: string) => {
-    const r = await fetch(`/api/v1/admin/guardian/bans/${encodeURIComponent(ip)}`, {
+    const res = await guardianFetch<{ message?: string }>(`/api/v1/admin/guardian/bans/${encodeURIComponent(ip)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
     });
-    if (r.ok) {
+    if (res.ok) {
       await loadBans(bansPage.page);
       await loadStatus();
       await loadActions(1);
       flash(`已解除 IP ${ip} 封禁`);
+    } else {
+      flash(res.data.message || '解除封禁失败');
     }
   };
 
@@ -795,7 +844,14 @@ export function AiGuardianPanel({ token }: { token: string }) {
             </table>
           </div>
           <div className="border-t border-slate-100 px-4 py-3">
-            <AdminPagination meta={bansPage} onPageChange={(p) => loadBans(p)} />
+            <AdminPagination
+              meta={bansPage}
+              onPageChange={(p) => loadBans(p)}
+              onPageSizeChange={(s) => {
+                setBansPageSize(s);
+                loadBans(1, s);
+              }}
+            />
           </div>
         </div>
       )}
@@ -846,7 +902,14 @@ export function AiGuardianPanel({ token }: { token: string }) {
             </table>
           </div>
           <div className="border-t border-slate-100 px-4 py-3">
-            <AdminPagination meta={actionsPage} onPageChange={(p) => loadActions(p)} />
+            <AdminPagination
+              meta={actionsPage}
+              onPageChange={(p) => loadActions(p)}
+              onPageSizeChange={(s) => {
+                setActionsPageSize(s);
+                loadActions(1, s);
+              }}
+            />
           </div>
         </div>
       )}
@@ -951,10 +1014,22 @@ export function AiGuardianPanel({ token }: { token: string }) {
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">手动封禁异常 IP</h3>
-              <button type="button" onClick={() => setShowBanModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBanModal(false);
+                  setBanModalError('');
+                }}
+                className="text-slate-400 hover:text-slate-600"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
+            {banModalError && (
+              <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-600">
+                {banModalError}
+              </div>
+            )}
             <div className="mt-4 space-y-3.5">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-600">目标 IP 地址</label>

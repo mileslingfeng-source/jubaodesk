@@ -33,15 +33,25 @@ export function MobileAuthSheet({ onClose, onSuccess, onToast }: Props) {
 
   const deviceLabel = /iPhone|iPad|iOS/i.test(navigator.userAgent) ? 'iPhone 客户端' : 'Android 客户端';
 
+  const switchMode = (next: AuthMode) => {
+    setMode(next);
+    setPassword('');
+    setConfirmPwd('');
+    setCode('');
+    setError('');
+    setShowPwd(false);
+  };
+
   const handleSendCode = async () => {
     setError('');
-    if (!email.trim()) {
-      setError('请先输入电子邮箱地址');
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('请输入有效的电子邮箱地址');
       return;
     }
     setLoading(true);
     const endpoint = mode === 'forgot' ? '/api/v1/auth/forgot-password' : '/api/v1/auth/send-register-code';
-    const res = await apiRequest(endpoint, { method: 'POST', body: { email: email.trim() }, token: '' });
+    const res = await apiRequest(endpoint, { method: 'POST', body: { email: cleanEmail }, token: '' });
     setLoading(false);
     if (res.ok) {
       setCooldown(60);
@@ -58,6 +68,10 @@ export function MobileAuthSheet({ onClose, onSuccess, onToast }: Props) {
       if (!/^\d{6}$/.test(code.trim())) return setError('请输入 6 位邮箱验证码');
       if (password.length < 6) return setError('密码长度至少需要 6 位');
       if (password !== confirmPwd) return setError('两次输入的密码不一致');
+    }
+    if (mode === 'forgot') {
+      if (!/^\d{6}$/.test(code.trim())) return setError('请输入 6 位邮箱重置验证码');
+      if (password.length < 6) return setError('新密码长度至少需要 6 位');
     }
     setLoading(true);
     if (mode === 'login') {
@@ -111,10 +125,8 @@ export function MobileAuthSheet({ onClose, onSuccess, onToast }: Props) {
     setLoading(false);
     if (res.ok) {
       onToast('密码重置成功，请使用新密码登录');
-      setMode('login');
       setAccount(email.trim());
-      setPassword('');
-      setCode('');
+      switchMode('login');
     } else {
       setError(res.data.message || '重置失败');
     }
@@ -283,17 +295,17 @@ export function MobileAuthSheet({ onClose, onSuccess, onToast }: Props) {
 
         <div className="mt-4 flex items-center justify-center gap-4 text-xs text-slate-500 dark:text-slate-400">
           {mode !== 'login' && (
-            <button type="button" onClick={() => { setMode('login'); setError(''); }} className="font-semibold text-blue-600 dark:text-sky-400">
+            <button type="button" onClick={() => switchMode('login')} className="font-semibold text-blue-600 dark:text-sky-400">
               返回登录
             </button>
           )}
           {mode === 'login' && (
             <>
-              <button type="button" onClick={() => { setMode('forgot'); setError(''); }} className="font-semibold text-blue-600 dark:text-sky-400">
+              <button type="button" onClick={() => switchMode('forgot')} className="font-semibold text-blue-600 dark:text-sky-400">
                 忘记密码
               </button>
               <span className="text-slate-300 dark:text-white/15">|</span>
-              <button type="button" onClick={() => { setMode('register'); setError(''); }} className="font-semibold text-blue-600 dark:text-sky-400">
+              <button type="button" onClick={() => switchMode('register')} className="font-semibold text-blue-600 dark:text-sky-400">
                 免费注册账号
               </button>
             </>

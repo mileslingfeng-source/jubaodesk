@@ -95,7 +95,7 @@ export function AuthPage({
           ? { username: username.trim(), email: email.trim(), emailCode: emailCode.trim(), password, deviceName: '官网 Web', osInfo: navigator.platform }
           : mode === 'forgot'
             ? { email: email.trim(), code: emailCode.trim(), newPassword: password }
-            : { account: (email || username).trim(), password, deviceName: '官网 Web', osInfo: navigator.platform };
+            : { account: email.trim(), password, deviceName: '官网 Web', osInfo: navigator.platform };
 
       const r = await fetch(endpoint, {
         method: 'POST',
@@ -110,9 +110,17 @@ export function AuthPage({
           setPassword('');
           switchMode('login');
         } else {
-          if (keepSignedIn && d.token) {
+          if (d.token) {
             try {
-              localStorage.setItem('jubaodesk_web_token', d.token);
+              if (keepSignedIn) {
+                localStorage.setItem('jubaodesk_web_token', d.token);
+              } else {
+                sessionStorage.setItem('jubaodesk_web_token', d.token);
+              }
+              if (d.user?.username) {
+                localStorage.setItem('jubaodesk_web_user', String(d.user.username));
+              }
+              window.dispatchEvent(new Event('jb-web-auth-change'));
             } catch {}
           }
           onToast(mode === 'register' ? `注册成功！欢迎加入 JubaoDesk，${d.user?.username}` : `登录成功，${d.user?.username}`);

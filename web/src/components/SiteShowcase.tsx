@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Zap,
@@ -25,17 +25,19 @@ interface Edition {
   size: string;
   summary: string;
   highlights: string[];
+  available: boolean;
 }
 
 const EDITIONS: Edition[] = [
   {
     id: 'win-x64',
-    name: 'Windows 专业版 v1.8.3 (x64)',
+    name: 'Windows 专业版 v1.8.4 (x64)',
     tag: '主推 · 永久免费',
     os: 'Windows 10 / 11 (64位)',
     size: '133.2 MB',
     summary: '原生 60fps 硬件编解码、快捷访问免密直连、UAC 提权与系统级无人值守。',
     highlights: ['60fps AV1/H.265 流畅画质', '支持随机密码与自定义固定密码', '多显示器切换与双向文件传输', '全功能永久免费无广告'],
+    available: true,
   },
   {
     id: 'mac-arm',
@@ -45,6 +47,7 @@ const EDITIONS: Edition[] = [
     size: '28.1 MB',
     summary: '专为 Retina 显示屏优化的色彩还原，丝滑适配触控板与快捷键映射。',
     highlights: ['Retina HiDPI 无损清晰度', '原生 Metal 硬件加速渲染', '云端设备与分组毫秒同步'],
+    available: false,
   },
   {
     id: 'mobile-app',
@@ -54,6 +57,7 @@ const EDITIONS: Edition[] = [
     size: '18.6 MB',
     summary: '随时随地用手机控制办公室或家里的电脑，支持触控手势与快捷工具栏。',
     highlights: ['手势缩放与虚拟鼠标模式', '低流量自适应清晰度', '一键唤醒托管设备'],
+    available: false,
   },
 ];
 
@@ -100,6 +104,16 @@ export function SiteShowcase({ onAddToBag }: { onAddToBag: (edition: Edition) =>
   const [specTab, setSpecTab] = useState('perf');
   const [playing, setPlaying] = useState(true);
   const [liked, setLiked] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!playing) return;
+    const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (reduced) return;
+    const timer = window.setInterval(() => {
+      setSlideIdx((i) => (i + 1) % CAROUSEL_SLIDES.length);
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [playing]);
 
   return (
     <div className="mx-auto w-full max-w-[1440px] space-y-28 px-8 py-20 lg:px-14">
@@ -377,13 +391,19 @@ export function SiteShowcase({ onAddToBag }: { onAddToBag: (edition: Edition) =>
                     关闭
                   </button>
                   <button
+                    disabled={!activeEdition.available}
                     onClick={() => {
+                      if (!activeEdition.available) return;
                       onAddToBag(activeEdition);
                       setActiveEdition(null);
                     }}
-                    className="rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 px-6 py-2.5 text-sm font-semibold text-white shadow-lg hover:from-blue-700 hover:to-sky-600"
+                    className={`rounded-xl px-6 py-2.5 text-sm font-semibold text-white transition-all ${
+                      activeEdition.available
+                        ? 'bg-gradient-to-r from-blue-600 to-sky-500 shadow-lg hover:from-blue-700 hover:to-sky-600'
+                        : 'cursor-not-allowed bg-slate-300 text-slate-600 shadow-none'
+                    }`}
                   >
-                    加入下载清单（免费）
+                    {activeEdition.available ? '加入下载清单（免费）' : '即将发布，敬请期待'}
                   </button>
                 </div>
               </motion.div>

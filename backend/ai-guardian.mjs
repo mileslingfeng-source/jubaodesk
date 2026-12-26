@@ -138,6 +138,11 @@ export class AiGuardianAgent {
     this.ipThreatScore = new Map(); // ip -> { score, resetAt }
     this.globalOtpWindow = { count: 0, resetAt: Date.now() + 60_000 };
     this.banCache = new Map(); // ip -> { expiresAtMs, reason }
+    this.pendingBanHits = new Map(); // ip -> hit delta flushed in patrol/self-heal
+    this._configCache = null;
+    this._configCacheExp = 0;
+    this._whitelistCache = null;
+    this._whitelistCacheExp = 0;
     this.timer = null;
 
     initGuardianSchema(db);
@@ -173,10 +178,14 @@ export class AiGuardianAgent {
   }
 
   getConfig() {
+    const now = Date.now();
+    if (this._configCache && now < this._configCacheExp) {
+      return this._configCache;
+    }
     const rows = this.db.prepare('SELECT key, value FROM guardian_config').all();
     const cfg = { ...DEFAULT_CONFIG };
     for (const r of rows) cfg[r.key] = r.value;
-    return {
+    const parsed = {
       enabled: cfg.enabled === 'true',
       autoBanEnabled: cfg.auto_ban_enabled === 'true',
       highDefenseMode: cfg.high_defense_mode === 'true',
@@ -187,6 +196,14 @@ export class AiGuardianAgent {
       banDurationMin: Math.max(5, Number(cfg.ban_duration_min || 60)),
       autoWalCheckpoint: cfg.auto_wal_checkpoint === 'true',
     };
+    this._configCache = parsed;
+    this._configCacheExp = now + 10_000;
+    return parsed;
+  }
+
+  invalidateWhitelistCache() {
+    this._whitelistCache = null;
+    this._whitelistCacheExp = 0;
   }
 
   updateConfig(patch = {}) {
@@ -216,6 +233,8 @@ export class AiGuardianAgent {
       changed.push(`${dbKey}=${val}`);
     }
     if (changed.length > 0) {
+      this._configCache = null;
+      this._configCacheExp = 0;
       this.logAction('CONFIG_UPDATED', 'guardian_config', 'info', '管理员更新 AI 守护策略', changed.join(', '), 'operator');
     }
     return this.getConfig();
@@ -224,14 +243,23 @@ export class AiGuardianAgent {
   isWhitelisted(ip) {
     const clean = String(ip || '').trim();
     if (!clean || clean === '127.0.0.1' || clean === '::1') return true;
+    const now = Date.now();
+    if (this._whitelistCache && now < this._whitelistCacheExp) {
+      return this._whitelistCache.has(clean);
+    }
     try {
       const row = this.db.prepare("SELECT value FROM security_settings WHERE key = 'ip_whitelist'").get();
-      if (!row?.value) return false;
-      const list = String(row.value)
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      return list.includes(clean);
+      const set = new Set(
+        row?.value
+          ? String(row.value)
+              .split(/[\s,;]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : []
+      );
+      this._whitelistCache = set;
+      this._whitelistCacheExp = now + 10_000;
+      return set.has(clean);
     } catch {
       return false;
     }
@@ -405,10 +433,8 @@ export class AiGuardianAgent {
     const ban = this.banCache.get(ip);
     if (ban) {
       if (ban.expiresAtMs > Date.now()) {
-        try {
-          this.db.prepare('UPDATE guardian_ip_bans SET hit_count = hit_count + 1 WHERE ip = ?').run(ip);
-        } catch {
-          // non-fatal
+        if (this.pendingBanHits.size < 5000 || this.pendingBanHits.has(ip)) {
+          this.pendingBanHits.set(ip, (this.pendingBanHits.get(ip) || 0) + 1);
         }
         return {
           blocked: true,
@@ -505,9 +531,24 @@ export class AiGuardianAgent {
     };
   }
 
+  _flushPendingBanHits() {
+    if (this.pendingBanHits.size === 0) return;
+    const stmt = this.db.prepare('UPDATE guardian_ip_bans SET hit_count = hit_count + ? WHERE ip = ?');
+    for (const [ip, delta] of this.pendingBanHits) {
+      try {
+        if (delta > 0) stmt.run(delta, ip);
+      } catch {
+        // non-fatal
+      }
+    }
+    this.pendingBanHits.clear();
+  }
+
   runSelfHeal(triggerSource = 'operator') {
     const nowIso = new Date().toISOString();
     const results = [];
+
+    this._flushPendingBanHits();
 
     // 1. Clean expired bans
     const expiredBans = this.db.prepare('DELETE FROM guardian_ip_bans WHERE expires_at <= ?').run(nowIso).changes;
@@ -521,11 +562,11 @@ export class AiGuardianAgent {
       .run(dayAgo).changes;
     results.push(`清理过期验证码 ${prunedOtps} 条`);
 
-    // 3. Clean revoked sessions older than 7 days
-    const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+    // 3. Clean revoked sessions older than 15 days (must exceed 14-day JWT TTL)
+    const retentionCutoff = new Date(Date.now() - 15 * 24 * 3600 * 1000).toISOString();
     const prunedSessions = this.db
       .prepare('DELETE FROM user_sessions WHERE revoked = 1 AND last_active_at < ?')
-      .run(weekAgo).changes;
+      .run(retentionCutoff).changes;
     results.push(`清理已吊销旧会话 ${prunedSessions} 条`);
 
     // 4. Prune in-memory windows
@@ -549,6 +590,7 @@ export class AiGuardianAgent {
     this.patrolCount += 1;
     this.lastPatrolAt = new Date().toISOString();
     this._pruneWindows();
+    this._flushPendingBanHits();
 
     const cfg = this.getConfig();
     const metrics = this.getSystemMetrics();

@@ -24,7 +24,6 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
   const [showPwd, setShowPwd] = useState(false);
   const [showTerms, setShowTerms] = useState(false);
   const [agreed, setAgreed] = useState(true);
-  const [keepSignedIn, setKeepSignedIn] = useState(true);
   const [cooldown, setCooldown] = useState(0);
   const [error, setError] = useState('');
   const [shakeKey, setShakeKey] = useState(0);
@@ -139,6 +138,14 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (!/^\d{6}$/.test(resetCode.trim())) {
+      triggerError('请输入 6 位邮箱重置验证码');
+      return;
+    }
+    if (password.length < 6) {
+      triggerError('新密码至少需要 6 位');
+      return;
+    }
     setLoading(true);
     const res = await window.jubaodesk.resetPassword({
       email: email.trim(),
@@ -412,17 +419,6 @@ export function AuthModal({ onClose, onSuccess, onToast }: Props) {
                 </button>
               </span>
             </label>
-            {mode === 'login' && (
-              <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
-                <input
-                  type="checkbox"
-                  checked={keepSignedIn}
-                  onChange={(e) => setKeepSignedIn(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 accent-blue-600 dark:border-white/20"
-                />
-                <span>保持登录</span>
-              </label>
-            )}
           </div>
         )}
 

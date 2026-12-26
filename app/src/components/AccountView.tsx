@@ -206,7 +206,7 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
           <div className="flex items-center justify-between rounded-2xl border border-slate-200 dark:border-white/[0.07] bg-white dark:bg-[#11192B] p-6">
             <div className="flex items-center gap-4">
               <div
-                className="flex h-14 w-14 items-center justify-center rounded-2xl text-[20px] font-bold text-slate-900 dark:text-white shadow-lg"
+                className="flex h-14 w-14 items-center justify-center rounded-2xl text-[20px] font-bold text-white shadow-lg"
                 style={{ backgroundColor: user.avatarColor || '#2563EB' }}
               >
                 {user.username.slice(0, 1).toUpperCase()}
@@ -591,7 +591,7 @@ export function AccountView({ user, onOpenAuth, onUnauthorized, onLogout, onToas
                 <button
                   type="button"
                   onClick={() => setShowPwdModal(false)}
-                  className="rounded-xl border border-slate-200 dark:border-white/10 px-4 py-2 text-[12px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-100 dark:bg-white/[0.06]"
+                  className="rounded-xl border border-slate-200 dark:border-white/10 px-4 py-2 text-[12px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:bg-white/[0.06] dark:hover:bg-white/[0.1]"
                 >
                   取消
                 </button>

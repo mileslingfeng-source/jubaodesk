@@ -38,7 +38,7 @@ export default function App() {
   const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.8.3');
+  const [appVersion, setAppVersion] = useState('1.8.4');
 
   useEffect(() => {
     window.jubaodesk
@@ -114,9 +114,13 @@ export default function App() {
       setData((prev) => (prev ? { ...prev, tempPassword: nextPwd } : prev));
       showToast('会话已结束，随机访问密码已自动刷新');
     });
+    const offToast = window.jubaodesk.onAppToast?.((msg) => {
+      if (msg) showToast(msg);
+    });
     return () => {
       clearInterval(timer);
       if (typeof offPwd === 'function') offPwd();
+      if (typeof offToast === 'function') offToast();
     };
   }, [loadBootstrap, showToast]);
 
@@ -135,6 +139,10 @@ export default function App() {
 
   const handleRefreshPassword = async () => {
     const res = await window.jubaodesk.refreshPassword();
+    if (res.ok === false || res.error) {
+      showToast(res.error || '刷新随机密码失败，请稍后重试');
+      return;
+    }
     setData((prev) => (prev ? { ...prev, tempPassword: res.tempPassword } : prev));
     showToast('已更新随机访问密码');
   };

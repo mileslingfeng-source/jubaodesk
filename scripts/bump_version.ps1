@@ -6,6 +6,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+$AppPkgPath = Join-Path $Root "app\package.json"
+if (-not (Test-Path $AppPkgPath)) {
+    throw "Cannot locate $AppPkgPath to determine current version."
+}
+$OldVersion = (Get-Content $AppPkgPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+if ($OldVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Unexpected current version in app/package.json: $OldVersion"
+}
+if ($OldVersion -eq $Version) {
+    Write-Host "Current version is already v$Version; no replacement needed."
+    exit 0
+}
+$OldEsc = [regex]::Escape($OldVersion)
+Write-Host "Bumping JubaoDesk version: v$OldVersion -> v$Version"
+
 $Files = @(
     "app\package.json",
     "web\package.json",
@@ -42,12 +57,12 @@ foreach ($rel in $Files) {
     if (-not (Test-Path $full)) { continue }
     $orig = [System.IO.File]::ReadAllText($full, $Utf8NoBom)
     $next = $orig
-    # Replace semantic version patterns like 1.x.y and 1.x.y.0
-    $next = [regex]::Replace($next, '(?<!\d)1\.\d+\.\d+\.0(?!\d)', "$Version.0")
-    $next = [regex]::Replace($next, '(?<!\d)1\.\d+\.\d+(?!\d)', $Version)
+    # Replace exact current version (supports 1.x.y, 2.x.y, etc. without touching 3rd-party dependency versions)
+    $next = [regex]::Replace($next, "(?<!\d)$OldEsc\.0(?!\d)", "$Version.0")
+    $next = [regex]::Replace($next, "(?<!\d)$OldEsc(?!\d)", $Version)
     if ($next -ne $orig) {
         [System.IO.File]::WriteAllText($full, $next, $Utf8NoBom)
-        Write-Host "BUMPED: $rel -> $Version"
+        Write-Host "BUMPED: $rel ($OldVersion -> $Version)"
         $Updated++
     }
 }

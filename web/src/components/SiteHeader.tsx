@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ChevronDown, Download, Shield, Monitor, Smartphone, Globe, ArrowRight } from 'lucide-react';
+import { ChevronDown, Download, Shield, Monitor, Smartphone, Globe, ArrowRight, LogOut, UserCheck } from 'lucide-react';
 import { MagneticRippleButton } from './MotionKit';
 import { BrandLogo } from './BrandLogo';
 
@@ -8,17 +8,56 @@ interface Props {
   currentPath: string;
   onNavigate: (path: string) => void;
   onOpenDownloadDrawer: () => void;
+  onToast?: (msg: string) => void;
 }
 
 const PRODUCT_ITEMS = [
-  { icon: Monitor, title: 'Windows 桌面客户端 v1.8.3', desc: '原生 60fps 超清流畅远程桌面，支持快捷访问与无人值守' },
+  { icon: Monitor, title: 'Windows 桌面客户端 v1.8.4', desc: '原生 60fps 超清流畅远程桌面，支持快捷访问与无人值守' },
   { icon: Globe, title: '全平台永久免费策略', desc: '个人与企业均免费使用，无时长限制、无广告弹窗' },
   { icon: Shield, title: '端到端安全加密隧道', desc: 'Ed25519 密钥校验与全链路加密，安全可靠' },
   { icon: Smartphone, title: '多端设备云同步', desc: '一套账号同步所有设备列表、自定义分组与快捷连接' },
 ];
 
-export function SiteHeader({ currentPath, onNavigate, onOpenDownloadDrawer }: Props) {
+export function SiteHeader({ currentPath, onNavigate, onOpenDownloadDrawer, onToast }: Props) {
   const [dropOpen, setDropOpen] = useState(false);
+  const [webAuth, setWebAuth] = useState<{ token: string; username: string } | null>(null);
+
+  useEffect(() => {
+    const syncAuth = () => {
+      try {
+        const token = localStorage.getItem('jubaodesk_web_token') || sessionStorage.getItem('jubaodesk_web_token') || '';
+        const username = localStorage.getItem('jubaodesk_web_user') || '';
+        setWebAuth(token ? { token, username } : null);
+      } catch {
+        setWebAuth(null);
+      }
+    };
+    syncAuth();
+    window.addEventListener('storage', syncAuth);
+    window.addEventListener('jb-web-auth-change', syncAuth);
+    return () => {
+      window.removeEventListener('storage', syncAuth);
+      window.removeEventListener('jb-web-auth-change', syncAuth);
+    };
+  }, [currentPath]);
+
+  const handleWebLogout = async () => {
+    const token = webAuth?.token;
+    if (token) {
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    try {
+      localStorage.removeItem('jubaodesk_web_token');
+      sessionStorage.removeItem('jubaodesk_web_token');
+      localStorage.removeItem('jubaodesk_web_user');
+    } catch {}
+    setWebAuth(null);
+    window.dispatchEvent(new Event('jb-web-auth-change'));
+    onToast?.('已安全退出登录');
+  };
 
   const goSection = (hash: string) => {
     setDropOpen(false);
@@ -40,7 +79,7 @@ export function SiteHeader({ currentPath, onNavigate, onOpenDownloadDrawer }: Pr
           <BrandLogo size={36} />
           <span className="text-lg font-extrabold tracking-tight text-slate-900">JubaoDesk</span>
           <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700">
-            v1.8.3 · 永久免费
+            v1.8.4 · 永久免费
           </span>
         </button>
 
@@ -121,13 +160,30 @@ export function SiteHeader({ currentPath, onNavigate, onOpenDownloadDrawer }: Pr
 
         {/* Actions */}
         <div className="flex items-center gap-3.5">
-          <button
-            type="button"
-            onClick={() => onNavigate('/login')}
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-xs transition-colors hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700"
-          >
-            登录 / 注册
-          </button>
+          {webAuth ? (
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">
+                <UserCheck className="h-3.5 w-3.5" />
+                <span className="max-w-[96px] truncate">{webAuth.username || '已登录'}</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleWebLogout}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                退出登录
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onNavigate('/login')}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-xs transition-colors hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700"
+            >
+              登录 / 注册
+            </button>
+          )}
           <MagneticRippleButton
             onClick={onOpenDownloadDrawer}
             className="group rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 px-5 py-2.5 text-sm font-semibold text-white shadow-[0_10px_28px_rgba(37,99,235,0.28)] hover:from-blue-700 hover:to-sky-600"

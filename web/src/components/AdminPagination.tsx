@@ -15,7 +15,7 @@ export function AdminPagination({
 }: {
   meta: AdminPaginationMeta;
   onPageChange: (p: number) => void;
-  onPageSizeChange: (s: number) => void;
+  onPageSizeChange?: (s: number) => void;
 }) {
   const { page, pageSize, total, totalPages } = meta;
   const start = total === 0 ? 0 : (page - 1) * pageSize + 1;
@@ -33,16 +33,18 @@ export function AdminPagination({
           显示 <strong className="font-mono text-slate-800">{start}–{end}</strong> / 共{' '}
           <strong className="font-mono text-slate-800">{total}</strong> 条
         </span>
-        <select
-          value={pageSize}
-          onChange={(e) => onPageSizeChange(Number(e.target.value))}
-          aria-label="每页显示条数"
-          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-blue-500 focus:outline-none"
-        >
-          <option value={15}>15 条 / 页</option>
-          <option value={30}>30 条 / 页</option>
-          <option value={50}>50 条 / 页</option>
-        </select>
+        {onPageSizeChange && (
+          <select
+            value={pageSize}
+            onChange={(e) => onPageSizeChange(Number(e.target.value))}
+            aria-label="每页显示条数"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-blue-500 focus:outline-none"
+          >
+            <option value={15}>15 条 / 页</option>
+            <option value={30}>30 条 / 页</option>
+            <option value={50}>50 条 / 页</option>
+          </select>
+        )}
       </div>
 
       <div className="flex items-center gap-1">

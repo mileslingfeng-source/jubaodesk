@@ -572,13 +572,12 @@ export function SettingsView({
                       disabled={saving}
                       onChange={(e) => {
                         const v = e.target.value as AppPreferences['proxyMode'];
-                        const label = v === 'none' ? '直接连接' : v === 'system' ? '跟随系统代理' : '自定义 SOCKS5';
+                        const label = v === 'none' ? '直接连接' : '自定义 SOCKS5';
                         patchPref('proxyMode', v, `网络代理模式已切换为：${label}`);
                       }}
                       className="h-9 rounded-xl border border-slate-200 bg-slate-50 px-3 text-[12.5px] font-medium text-slate-800 focus:border-blue-500 focus:outline-none dark:border-white/10 dark:bg-[#090E1A] dark:text-slate-100"
                     >
                       <option value="none">直接连接（默认）</option>
-                      <option value="system">跟随系统代理</option>
                       <option value="socks5">自定义 SOCKS5 代理</option>
                     </select>
                   }
