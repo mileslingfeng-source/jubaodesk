@@ -223,6 +223,11 @@ export class MobileRemoteHost {
   private frameWatchdogTimer: NodeJS.Timeout | null = null;
   private lastFrameSentAt = 0;
   private captureRestartCount = 0;
+  private inFlightFrames = 0;
+  private clientSupportsAck = false;
+  private lastAckAt = 0;
+  private lastFrameSig = '';
+  private lastUniqueFrameAt = 0;
 
   constructor(cb: MobileHostCallbacks) {
     this.cb = cb;
@@ -407,15 +412,49 @@ export class MobileRemoteHost {
     }
   }
 
+  private canSendNextFrame(): boolean {
+    if (!this.connected || !this.socket || this.socket.destroyed) return false;
+    if (this.socket.writableLength > 96 * 1024) return false;
+    if (this.clientSupportsAck) {
+      // Allow up to 2 frames in flight; auto-release if ACK delayed >1200ms (packet loss / stall guard)
+      if (this.inFlightFrames >= 2) {
+        if (Date.now() - this.lastAckAt > 1200 && Date.now() - this.lastFrameSentAt > 1200) {
+          this.inFlightFrames = 0;
+        } else {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private computeFrameSig(buf: Buffer): string {
+    const n = buf.length;
+    if (n < 64) return `${n}`;
+    const q1 = buf.readUInt32BE(n >> 2);
+    const q2 = buf.readUInt32BE(n >> 1);
+    const q3 = buf.readUInt32BE((n * 3) >> 2);
+    const tail = buf.readUInt32BE(n - 16);
+    return `${n}:${q1}:${q2}:${q3}:${tail}`;
+  }
+
   private sendBinary(buf: Buffer): void {
-    if (!this.connected || !this.socket || this.socket.destroyed) return;
-    if (this.socket.writableLength > 512 * 1024) {
-      this.lastFrameSentAt = Date.now();
+    if (!this.canSendNextFrame()) return;
+    const now = Date.now();
+    const sig = this.computeFrameSig(buf);
+    // Skip duplicate static frames to keep pipe empty; send periodic keepalive frame every 2.5s
+    if (sig === this.lastFrameSig && now - this.lastUniqueFrameAt < 2500) {
+      this.lastFrameSentAt = now;
       return;
     }
+    this.lastFrameSig = sig;
+    this.lastUniqueFrameAt = now;
     try {
-      this.socket.write(encodeClientFrame(0x2, buf));
-      this.lastFrameSentAt = Date.now();
+      this.socket!.write(encodeClientFrame(0x2, buf));
+      this.lastFrameSentAt = now;
+      if (this.clientSupportsAck) {
+        this.inFlightFrames += 1;
+      }
     } catch {
       this.closeSocket();
     }
@@ -496,6 +535,16 @@ export class MobileRemoteHost {
     }
     if (type === 'ping') {
       this.sendJson({ type: 'pong', ts: msg.ts });
+      return;
+    }
+    if (type === 'frame_ack') {
+      this.clientSupportsAck = true;
+      this.lastAckAt = Date.now();
+      this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
+      // Immediately trigger next frame when pipe opens up (low-latency closed loop)
+      if (this.streaming && !this.captureReady && !this.wgcBusy) {
+        this.scheduleWgcFrame(10);
+      }
       return;
     }
 
@@ -685,6 +734,11 @@ export class MobileRemoteHost {
     this.wgcFailCount = 0;
     this.captureReady = false;
     this.captureRestartCount = 0;
+    this.inFlightFrames = 0;
+    this.clientSupportsAck = false;
+    this.lastAckAt = Date.now();
+    this.lastFrameSig = '';
+    this.lastUniqueFrameAt = 0;
     this.lastFrameSentAt = Date.now();
     if (mode !== 'view' && process.platform === 'win32') {
       this.ensureInputHelper();
@@ -744,16 +798,16 @@ export class MobileRemoteHost {
 
   private async captureWgcFrame(): Promise<void> {
     if (!this.streaming || !this.connected || this.captureReady || this.wgcBusy) return;
-    if (this.socket && this.socket.writableLength > 256 * 1024) return;
+    if (!this.canSendNextFrame()) return;
     this.wgcBusy = true;
     const gen = this.wgcGeneration;
     let timeoutHandle: NodeJS.Timeout | null = null;
     try {
       const disp = screen.getPrimaryDisplay();
       const aspect = disp.size.width / Math.max(1, disp.size.height);
-      const targetW = this.streamQuality === 'best' ? 1440 : this.streamQuality === 'speed' ? 854 : 1152;
-      const targetH = Math.max(320, Math.round(targetW / aspect));
-      const jpegQ = this.streamQuality === 'best' ? 72 : this.streamQuality === 'speed' ? 48 : 60;
+      const targetW = this.streamQuality === 'best' ? 1280 : this.streamQuality === 'speed' ? 720 : 960;
+      const targetH = Math.max(270, Math.round(targetW / aspect));
+      const jpegQ = this.streamQuality === 'best' ? 62 : this.streamQuality === 'speed' ? 38 : 48;
 
       const sources = await Promise.race([
         desktopCapturer.getSources({

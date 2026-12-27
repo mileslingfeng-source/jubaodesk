@@ -445,6 +445,13 @@ export function MobileRemoteSession({
 
       const finish = () => {
         decodingRef.current = false;
+        if (!closed && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send('{"type":"frame_ack"}');
+          } catch {
+            // ignore
+          }
+        }
         if (!closed && mountedRef.current && latestBlobRef.current) {
           pumpDecode();
         }
@@ -473,6 +480,14 @@ export function MobileRemoteSession({
         // Explicitly tag MIME as image/jpeg and use latest-frame-wins offscreen decode
         // so iOS WKWebView never cancels in-flight decodes or freezes on frame #1
         const raw = evt.data;
+        if (latestBlobRef.current && ws.readyState === WebSocket.OPEN) {
+          // A queued frame was superseded by a newer one; ack it so host credit never drifts
+          try {
+            ws.send('{"type":"frame_ack"}');
+          } catch {
+            // ignore
+          }
+        }
         latestBlobRef.current =
           raw instanceof Blob && raw.type === 'image/jpeg'
             ? raw

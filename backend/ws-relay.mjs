@@ -103,8 +103,8 @@ class WsConn {
 
   sendBinary(buf) {
     if (this.closed || this.socket.destroyed) return false;
-    // Drop frame under severe socket backpressure so live latency stays low
-    if (this.socket.writableLength > 512 * 1024) return false;
+    // Drop frame under socket backpressure (>96 KB) so live latency stays sub-second
+    if (this.socket.writableLength > 96 * 1024) return false;
     try {
       this.socket.write(encodeWsFrame(0x2, buf));
       return true;
