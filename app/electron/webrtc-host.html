@@ -11,14 +11,15 @@
   let stream = null;
   let videoSender = null;
   let dataChannel = null;
+  let fastDataChannel = null;
   let pendingIce = [];
   let remoteDescSet = false;
   let disconnectTimer = null;
 
   const QUALITY_PRESETS = {
-    speed: { maxBitrate: 950_000, maxFramerate: 24, scaleDown: 1.5 },
-    auto:  { maxBitrate: 2_200_000, maxFramerate: 30, scaleDown: 1.0 },
-    best:  { maxBitrate: 4_500_000, maxFramerate: 60, scaleDown: 1.0 },
+    speed: { maxBitrate: 1_800_000, maxFramerate: 24, scaleDown: 1.25 },
+    auto:  { maxBitrate: 4_000_000, maxFramerate: 30, scaleDown: 1.0 },
+    best:  { maxBitrate: 8_000_000, maxFramerate: 30, scaleDown: 1.0 },
   };
 
   function clearDisconnectTimer() {
@@ -32,6 +33,10 @@
     clearDisconnectTimer();
     remoteDescSet = false;
     pendingIce = [];
+    if (fastDataChannel) {
+      try { fastDataChannel.close(); } catch {}
+      fastDataChannel = null;
+    }
     if (dataChannel) {
       try { dataChannel.close(); } catch {}
       dataChannel = null;
@@ -58,9 +63,38 @@
       params.encodings[0].maxBitrate = preset.maxBitrate;
       params.encodings[0].maxFramerate = preset.maxFramerate;
       params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
-      params.degradationPreference = 'maintain-framerate';
+      // Remote desktop MUST preserve razor-sharp text/UI resolution instead of blurring to chase FPS
+      params.degradationPreference = 'maintain-resolution';
       await videoSender.setParameters(params);
     } catch {}
+  }
+
+  function boostSdpBitrate(sdp, startKbps, maxKbps) {
+    try {
+      const lines = String(sdp || '').split('\r\n');
+      const out = [];
+      let inVideo = false;
+      for (const line of lines) {
+        if (line.startsWith('m=video ')) {
+          inVideo = true;
+          out.push(line);
+          continue;
+        }
+        if (line.startsWith('m=') && !line.startsWith('m=video ')) {
+          inVideo = false;
+        }
+        if (inVideo && line.startsWith('a=fmtp:') && !line.includes('x-google-start-bitrate')) {
+          out.push(
+            `${line};x-google-min-bitrate=1200;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`
+          );
+          continue;
+        }
+        out.push(line);
+      }
+      return out.join('\r\n');
+    } catch {
+      return sdp;
+    }
   }
 
   function preferH264(transceiver) {
@@ -87,6 +121,8 @@
   async function startSession(cfg) {
     cleanup();
     const { sourceId, quality = 'auto', iceServers = [], maxWidth = 1920, maxHeight = 1080 } = cfg || {};
+    const capW = Math.min(2560, Math.max(1280, Number(maxWidth) || 1920));
+    const capH = Math.min(1440, Math.max(720, Number(maxHeight) || 1080));
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -94,9 +130,11 @@
           mandatory: {
             chromeMediaSource: 'desktop',
             chromeMediaSourceId: sourceId,
-            maxWidth: Math.min(1920, Math.max(1280, Number(maxWidth) || 1920)),
-            maxHeight: Math.min(1200, Math.max(720, Number(maxHeight) || 1080)),
-            maxFrameRate: 60,
+            minWidth: Math.min(1280, capW),
+            minHeight: Math.min(720, capH),
+            maxWidth: capW,
+            maxHeight: capH,
+            maxFrameRate: 30,
           },
         },
       });
@@ -111,12 +149,14 @@
       window.jbRtc.sendState('failed', 'no_video_track');
       return;
     }
-    try { vTrack.contentHint = 'motion'; } catch {}
+    // Enable Chromium screen-content coding (crisp text & UI edges instead of motion blur)
+    try { vTrack.contentHint = 'detail'; } catch {}
 
     pc = new RTCPeerConnection({
       iceServers: Array.isArray(iceServers) && iceServers.length > 0
         ? iceServers
         : [{ urls: 'stun:stun.cloudflare.com:3478' }],
+      iceCandidatePoolSize: 2,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
@@ -126,16 +166,23 @@
     preferH264(tx);
     await applyQuality(quality);
 
-    dataChannel = pc.createDataChannel('input', { ordered: true });
-    dataChannel.onmessage = (evt) => {
-      if (typeof evt.data !== 'string') return;
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg && typeof msg === 'object') {
-          window.jbRtc.sendInput(msg);
-        }
-      } catch {}
+    const bindInputChannel = (ch) => {
+      ch.onmessage = (evt) => {
+        if (typeof evt.data !== 'string') return;
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg && typeof msg === 'object') {
+            window.jbRtc.sendInput(msg);
+          }
+        } catch {}
+      };
     };
+
+    // Reliable ordered channel for clicks/hotkeys/text + zero-retransmit unordered channel for mouse moves
+    dataChannel = pc.createDataChannel('input', { ordered: true });
+    bindInputChannel(dataChannel);
+    fastDataChannel = pc.createDataChannel('input-fast', { ordered: false, maxRetransmits: 0 });
+    bindInputChannel(fastDataChannel);
 
     pc.onicecandidate = (evt) => {
       if (evt.candidate) {
@@ -170,10 +217,14 @@
 
     try {
       const offer = await pc.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
-      await pc.setLocalDescription(offer);
+      const preset = QUALITY_PRESETS[quality] || QUALITY_PRESETS.auto;
+      const maxKbps = Math.round(preset.maxBitrate / 1000);
+      const startKbps = Math.min(maxKbps, 3500);
+      const boostedOffer = { type: offer.type, sdp: boostSdpBitrate(offer.sdp, startKbps, maxKbps) };
+      await pc.setLocalDescription(boostedOffer);
       window.jbRtc.sendSignal({
         type: 'webrtc_offer',
-        sdp: pc.localDescription ? pc.localDescription.sdp : offer.sdp,
+        sdp: pc.localDescription ? pc.localDescription.sdp : boostedOffer.sdp,
       });
     } catch (err) {
       cleanup();

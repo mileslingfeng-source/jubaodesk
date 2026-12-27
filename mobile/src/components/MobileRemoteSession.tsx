@@ -180,6 +180,7 @@ export function MobileRemoteSession({
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
+  const dcFastRef = useRef<RTCDataChannel | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>([{ urls: 'stun:stun.cloudflare.com:3478' }]);
   const useWebRtcRef = useRef(false);
   const qualityRef = useRef<DisplayQuality>(initialQuality);
@@ -342,6 +343,17 @@ export function MobileRemoteSession({
 
   const sendCmd = useCallback((payload: Record<string, unknown>) => {
     const raw = JSON.stringify(payload);
+    if (payload.type === 'move') {
+      const fast = dcFastRef.current;
+      if (fast && fast.readyState === 'open') {
+        try {
+          fast.send(raw);
+          return;
+        } catch {
+          // fallback
+        }
+      }
+    }
     const dc = dcRef.current;
     if (dc && dc.readyState === 'open') {
       try {
@@ -526,6 +538,14 @@ export function MobileRemoteSession({
       clearIceDisconnectTimer();
       remoteOfferApplied = false;
       pendingIce = [];
+      if (dcFastRef.current) {
+        try {
+          dcFastRef.current.close();
+        } catch {
+          // ignore
+        }
+        dcFastRef.current = null;
+      }
       if (dcRef.current) {
         try {
           dcRef.current.close();
@@ -573,10 +593,27 @@ export function MobileRemoteSession({
         pcRef.current = pc;
 
         pc.ondatachannel = (ev) => {
-          dcRef.current = ev.channel;
+          if (ev.channel.label === 'input-fast') {
+            dcFastRef.current = ev.channel;
+          } else {
+            dcRef.current = ev.channel;
+          }
         };
 
         pc.ontrack = (ev) => {
+          // Minimize WebRTC playout jitter buffer for snappy interactive remote desktop
+          try {
+            const rx = ev.receiver as RTCRtpReceiver & {
+              playoutDelayHint?: number;
+              jitterBufferTarget?: number;
+            };
+            if (rx) {
+              if ('playoutDelayHint' in rx) rx.playoutDelayHint = 0;
+              if ('jitterBufferTarget' in rx) rx.jitterBufferTarget = 0;
+            }
+          } catch {
+            // ignore
+          }
           const stream = ev.streams?.[0] || new MediaStream([ev.track]);
           const v = videoRef.current;
           if (!v || closed) return;
@@ -1011,7 +1048,7 @@ export function MobileRemoteSession({
     setCursor(nextPt);
 
     const now = Date.now();
-    if (now - lastMoveSentRef.current >= 24) {
+    if (now - lastMoveSentRef.current >= 16) {
       lastMoveSentRef.current = now;
       sendCmd({ type: 'move', x: nextPt.x, y: nextPt.y });
     }
@@ -1045,21 +1082,9 @@ export function MobileRemoteSession({
     lastTouchRef.current = null;
 
     if (start && !start.moved && Date.now() - start.time < 300) {
-      const now = Date.now();
+      // Zero-delay left-click: send immediately (two fast taps naturally form an OS double-click)
       const pt = { ...cursorRef.current };
-      if (singleTapTimerRef.current !== null && now - lastTapAtRef.current < 220) {
-        // Second tap within 220ms -> cancel pending single click and emit ONE clean double-click
-        window.clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = null;
-        lastTapAtRef.current = 0;
-        sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'double' });
-      } else {
-        lastTapAtRef.current = now;
-        singleTapTimerRef.current = window.setTimeout(() => {
-          singleTapTimerRef.current = null;
-          sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'left' });
-        }, 220);
-      }
+      sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'left' });
     }
   };
 

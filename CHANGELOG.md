@@ -4,6 +4,18 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.8.7] — 2026-12-27 (Razor-Sharp Desktop Text & Zero-Delay Input)
+
+### Fixed & Optimized
+- **WebRTC Sharpness & Native Resolution (`app/electron/webrtc-host.html`)**:
+  - Switched `vTrack.contentHint` from `'motion'` to `'detail'` (Chromium screen-content coding for crisp desktop text/UI) and `degradationPreference` from `'maintain-framerate'` to `'maintain-resolution'` so WebRTC never blurs text down to low resolution under high RTT.
+  - Raised capture ceiling from `1920×1200` to `2560×1440` native resolution (30 FPS, `auto: 4 Mbps`, `best: 8 Mbps`) and injected SDP `x-google-min-bitrate` / `x-google-start-bitrate=3500` so frame #1 renders razor-sharp immediately.
+- **Zero-Delay Click & Fast Unordered Mouse Move (`mobile/src/components/MobileRemoteSession.tsx`, `app/electron/webrtc-host.html`)**:
+  - Removed the artificial 220ms single-tap debounce delay so taps emit left-clicks immediately (0ms added delay; two rapid taps trigger native Windows double-click).
+  - Added an unreliable zero-retransmit `input-fast` DataChannel (`ordered: false, maxRetransmits: 0`) for 60Hz mouse movement (eliminating head-of-line blocking) and configured `playoutDelayHint = 0` / `jitterBufferTarget = 0` on the iOS/Android video receiver.
+
+---
+
 ## [v1.8.6] — 2026-12-27 (WebRTC Hardening & Stability)
 
 ### Fixed & Hardened
