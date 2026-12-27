@@ -1,5 +1,5 @@
 export const API_BASE = 'https://desk.agentsai.top';
-export const APP_VERSION = '1.8.8';
+export const APP_VERSION = '1.9.0';
 
 function friendlyError(status: number): string {
   if (status === 401) return '登录状态已失效或密码错误';

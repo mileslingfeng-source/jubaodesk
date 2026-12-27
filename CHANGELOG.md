@@ -4,6 +4,24 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.9.0] — 2026-12-27 (PC Control Mobile: Android Full Control & iOS ReplayKit Host)
+
+### Added
+- **Multi-Platform Device Schema & WSS Relay (`backend/db.mjs`, `backend/server.mjs`, `backend/ws-relay.mjs`, `backend/mobile-control.test.mjs`)**:
+  - Added idempotent `device_type` (`'windows' | 'android' | 'ios'`) columns on `devices` and `device_auth_hashes`, unified `normalizeDeviceType`, and returned `targetType` from `POST /api/v1/devices/verify-password` and `deviceType` from `/api/v1/devices` & `/api/v1/admin/devices`.
+  - Extended `/ws/mobile` `role=host` query with `deviceType` and included `hostType` in controller `connected` handshake, transparently relaying PC-to-mobile `tap`/`long_press`/`swipe`/`nav`/`pointer_hint`/`text`/`quality_change`/`webrtc_*` commands while preserving 100% backward compatibility with `v1.8.8`.
+- **Desktop Phone Controller Window & Auto-Routing (`app/electron/main.ts`, `app/electron/preload.ts`, `app/src/components/PhoneRemoteViewer.tsx`, `app/src/components/DevicesView.tsx`)**:
+  - Auto-routed `android` / `ios` targets in `connectRemoteSession` to a dedicated `BrowserWindow` (`?view=phone-viewer`, DevTools/F12 disabled in production) without launching the PC engine, and added `Smartphone` icons + `Android`/`iOS` badges in `DevicesView`.
+  - Built `PhoneRemoteViewer` with WebRTC H.264 (with `pendingIce` queue, `playoutDelayHint = 0`, 4s ICE `disconnected` fallback) + Canvas JPEG Frame-ACK fallback, `HD`/`兼容` channel badge, FPS/RTT telemetry, quality switch, 0°/90° rotation, PNG screenshot, Android full touch/scroll/7-key nav/text input, and iOS real-time red laser guidance.
+- **Android Root-Free Host Plugin & Mobile Host Panel (`mobile/plugins/jubaodesk-android-host/`, `mobile/src/components/MobileHostPanel.tsx`, `mobile/src/lib/hostIdentity.ts`)**:
+  - Packaged native Capacitor 6 plugin with `RemoteAccessibilityService` (tap, long press, swipe, nav, text/key injection) and foreground `ScreenCaptureService` (`MediaProjection` + `VirtualDisplay` + `ImageReader` + OkHttp persistent WSS with Frame-ACK flow control).
+  - Added persistent 9-digit mobile device ID, `hostSecret`, random/fixed password, 30s cloud heartbeat + auto `sync-self`, and left-aligned `控电脑 / 手机被控` switcher in the mobile Remote tab.
+- **iOS ReplayKit Broadcast Extension, Laser Overlay & CI Mounting (`mobile/plugins/jubaodesk-ios-host/`, `mobile/ios-extension/BroadcastUpload/`, `mobile/src/components/IosLaserOverlay.tsx`, `scripts/ios_add_broadcast_extension.rb`, `.github/workflows/build-ios-ipa.yml`)**:
+  - Built low-memory (<50MB) native `SampleHandler` (`CIContext` reuse + `URLSessionWebSocketTask` + Darwin notifications) and `JubaoDeskIosHost` Capacitor plugin (`RPSystemBroadcastPickerView` picker + App Group state sharing) paired with full-screen non-blocking `IosLaserOverlay`.
+  - Added `ios_add_broadcast_extension.rb` to automatically embed `BroadcastUpload.appex` into `Unsigned.ipa` (and into `AdHoc.ipa` when `APPLE_EXT_PROVISION_PROFILE_BASE64` is configured) without modifying CocoaPods targets.
+
+---
+
 ## [v1.8.8] — 2026-12-27 (WebRTC SDP RTX Fix, Channel Badge & Input Pre-Warm)
 
 ### Fixed & Optimized

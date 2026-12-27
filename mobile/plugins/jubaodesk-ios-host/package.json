@@ -1,0 +1,16 @@
+{
+  "name": "jubaodesk-ios-host",
+  "version": "1.0.0",
+  "description": "JubaoDesk native iOS ReplayKit Broadcast host & laser pointer plugin for Capacitor 6",
+  "main": "src/index.ts",
+  "module": "src/index.ts",
+  "types": "src/index.ts",
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  },
+  "peerDependencies": {
+    "@capacitor/core": "^6.0.0"
+  }
+}

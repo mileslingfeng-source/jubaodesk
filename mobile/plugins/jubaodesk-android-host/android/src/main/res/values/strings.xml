@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="jubaodesk_accessibility_label">JubaoDesk 远程协助操控服务</string>
+    <string name="jubaodesk_accessibility_description">允许您在授权远程协助会话期间，通过电脑远程点击、滑动及输入文字操作本机。随时可在系统设置中关闭。</string>
+</resources>

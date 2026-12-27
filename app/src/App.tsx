@@ -7,6 +7,7 @@ import { DevicesView } from './components/DevicesView';
 import { AccountView } from './components/AccountView';
 import { SettingsView } from './components/SettingsView';
 import { AuthModal } from './components/AuthModal';
+import { PhoneRemoteViewer } from './components/PhoneRemoteViewer';
 import type { BootstrapData } from './types';
 
 type NavTab = 'remote' | 'devices' | 'account' | 'settings';
@@ -28,6 +29,13 @@ function getInitialTheme(): ThemeMode {
 }
 
 export default function App() {
+  if (typeof window !== 'undefined' && window.location.search.includes('view=phone-viewer')) {
+    return <PhoneRemoteViewer />;
+  }
+  return <DesktopMainApp />;
+}
+
+function DesktopMainApp() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [tab, setTab] = useState<NavTab>('remote');
   const [data, setData] = useState<BootstrapData | null>(null);
@@ -38,7 +46,7 @@ export default function App() {
   const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.8.8');
+  const [appVersion, setAppVersion] = useState('1.9.0');
 
   useEffect(() => {
     window.jubaodesk

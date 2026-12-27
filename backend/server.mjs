@@ -71,8 +71,8 @@ setInterval(() => {
 
 const telemetry = new TelemetryClient({
   service: 'jubaodesk-backend',
-  version: '1.8.8',
-  buildSha: process.env.BUILD_SHA || 'prod-1.8.8',
+  version: '1.9.0',
+  buildSha: process.env.BUILD_SHA || 'prod-1.9.0',
   localSink: async (batch) => {
     ingestTelemetryEvents(db, batch);
   },
@@ -195,6 +195,17 @@ function recordLoginFailure(ip, account) {
 
 function clearLoginFailure(ip, account) {
   loginFailMap.delete(`${ip}:${String(account || '').toLowerCase()}`);
+}
+
+const VALID_DEVICE_TYPES = new Set(['windows', 'android', 'ios']);
+
+export function normalizeDeviceType(raw, osName = '') {
+  const explicit = String(raw || '').trim().toLowerCase();
+  if (VALID_DEVICE_TYPES.has(explicit)) return explicit;
+  const os = String(osName || '').trim().toLowerCase();
+  if (os.includes('android')) return 'android';
+  if (os.includes('ios') || os.includes('iphone') || os.includes('ipad')) return 'ios';
+  return 'windows';
 }
 
 function refreshStaleDevicesOffline() {
@@ -497,8 +508,8 @@ const server = http.createServer(async (req, res) => {
         ? Math.min(MAX_DOWNLOAD_BYTES, Math.max(0, Math.floor(rawBytes)))
         : 0;
       recordDownloadEvent(db, {
-        version: body.version || '1.8.8',
-        fileName: body.fileName || 'JubaoDesk-Setup-1.8.8-x64.exe',
+        version: body.version || '1.9.0',
+        fileName: body.fileName || 'JubaoDesk-Setup-1.9.0-x64.exe',
         bytesSize: clampedBytes,
         ip,
         geo,
@@ -553,14 +564,14 @@ const server = http.createServer(async (req, res) => {
     }
     // Health & Version Check
     if (method === 'GET' && p === '/api/v1/health') {
-      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.8.8', time: new Date().toISOString() });
+      return sendJson(res, 200, { ok: true, freePlan: true, version: '1.9.0', time: new Date().toISOString() });
     }
 
     if (method === 'GET' && p === '/api/v1/version') {
       return sendJson(res, 200, {
         ok: true,
-        latestVersion: '1.8.8',
-        minSupportedVersion: '1.8.8',
+        latestVersion: '1.9.0',
+        minSupportedVersion: '1.9.0',
         downloadUrl: process.env.PUBLIC_DOWNLOAD_URL || 'https://github.com/mileslingfeng-source/jubaodesk/releases/latest',
         releaseNotes: [
           '默认白蓝亮色主题，支持顶部栏一键切换黑夜主题并持久记忆',
@@ -1094,6 +1105,9 @@ const server = http.createServer(async (req, res) => {
       const now = new Date().toISOString();
       const hostname = String(body.hostname || '').trim();
       const osName = String(body.osName || '').trim();
+      const hasExplicitType = body.deviceType !== undefined && String(body.deviceType).trim() !== '';
+      const deviceType = normalizeDeviceType(body.deviceType, osName);
+      const shouldUpdateType = hasExplicitType || osName !== '' ? 1 : 0;
       const passwordHash = String(body.passwordHash || '').trim();
       const hostSecret = String(body.hostSecret || '').trim();
       const hostSecretHash = hostSecret.length >= 16 ? crypto.createHash('sha256').update(hostSecret).digest('hex') : '';
@@ -1118,30 +1132,38 @@ const server = http.createServer(async (req, res) => {
       recordInstallHeartbeat(db, {
         deviceId: remoteId,
         hostname,
-        osName: osName || 'Windows',
-        appVersion: String(body.version || '1.8.8'),
+        osName: osName || (deviceType === 'android' ? 'Android' : deviceType === 'ios' ? 'iOS' : 'Windows'),
+        appVersion: String(body.version || '1.9.0'),
         ip,
         geo,
       });
       if (/^[a-f0-9]{64}$/i.test(passwordHash)) {
         db.prepare(
-          `INSERT INTO device_auth_hashes (remote_id, pwd_hash, host_secret_hash, updated_at)
-           VALUES (?, ?, ?, ?)
+          `INSERT INTO device_auth_hashes (remote_id, pwd_hash, host_secret_hash, device_type, updated_at)
+           VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(remote_id) DO UPDATE SET
              pwd_hash = excluded.pwd_hash,
              host_secret_hash = CASE WHEN excluded.host_secret_hash != '' THEN excluded.host_secret_hash ELSE device_auth_hashes.host_secret_hash END,
+             device_type = CASE WHEN ? = 1 THEN excluded.device_type ELSE device_auth_hashes.device_type END,
              updated_at = excluded.updated_at`
-        ).run(remoteId, passwordHash.toLowerCase(), hostSecretHash, now);
+        ).run(remoteId, passwordHash.toLowerCase(), hostSecretHash, deviceType, now, shouldUpdateType);
+      } else if (existingHashRow && shouldUpdateType === 1) {
+        db.prepare('UPDATE device_auth_hashes SET device_type = ?, updated_at = ? WHERE remote_id = ?').run(
+          deviceType,
+          now,
+          remoteId
+        );
       }
       db.prepare(
         `UPDATE devices
          SET is_online = 1,
              last_seen_at = ?,
              hostname = CASE WHEN ? != '' THEN ? ELSE hostname END,
-             os_name = CASE WHEN ? != '' THEN ? ELSE os_name END
+             os_name = CASE WHEN ? != '' THEN ? ELSE os_name END,
+             device_type = CASE WHEN ? = 1 THEN ? ELSE device_type END
          WHERE remote_id = ?`
-      ).run(now, hostname, hostname, osName, osName, remoteId);
-      return sendJson(res, 200, { ok: true, time: now });
+      ).run(now, hostname, hostname, osName, osName, shouldUpdateType, deviceType, remoteId);
+      return sendJson(res, 200, { ok: true, time: now, deviceType });
     }
 
     // Pre-connect password verification (rate-limited + constant-time compare, validates BEFORE opening remote viewer)
@@ -1172,9 +1194,14 @@ const server = http.createServer(async (req, res) => {
           retryAfter: rl.retryAfter,
         });
       }
-      const row = db.prepare('SELECT pwd_hash FROM device_auth_hashes WHERE remote_id = ?').get(remoteId);
+      const row = db.prepare('SELECT pwd_hash, device_type FROM device_auth_hashes WHERE remote_id = ?').get(remoteId);
       if (!row) {
-        return sendJson(res, 200, { ok: true, verified: null, hostOnline: isHostWsOnline(remoteId) });
+        return sendJson(res, 200, {
+          ok: true,
+          verified: null,
+          hostOnline: isHostWsOnline(remoteId),
+          targetType: 'windows',
+        });
       }
       const a = Buffer.from(row.pwd_hash, 'utf8');
       const b = Buffer.from(passwordHash, 'utf8');
@@ -1203,6 +1230,7 @@ const server = http.createServer(async (req, res) => {
         verified: true,
         sessionTicket,
         hostOnline: isHostWsOnline(remoteId),
+        targetType: normalizeDeviceType(row.device_type),
       });
     }
 
@@ -1258,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
           isFavorite: Boolean(r.is_favorite),
           description: r.description || '',
           osName: r.os_name || 'Windows',
+          deviceType: r.device_type || 'windows',
           hostname: r.hostname || '',
           isOnline: Boolean(r.is_online) || wsLive,
           mobileReady: wsLive,
@@ -1304,6 +1333,10 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const pwd = String(body.quickPassword || '').trim();
+      const osNameInput = String(body.osName || '').trim();
+      const hasExplicitType = body.deviceType !== undefined && String(body.deviceType).trim() !== '';
+      const deviceType = normalizeDeviceType(body.deviceType, osNameInput);
+      const shouldUpdateType = hasExplicitType || osNameInput !== '' ? 1 : 0;
       const now = new Date().toISOString();
       const existing = db.prepare('SELECT * FROM devices WHERE user_id = ? AND remote_id = ?').get(user.id, remoteId);
       if (existing) {
@@ -1315,6 +1348,7 @@ const server = http.createServer(async (req, res) => {
           `UPDATE devices
            SET name = ?, group_id = ?, quick_password_enc = ?, has_quick_access = ?, description = ?,
                os_name = CASE WHEN ? != '' THEN ? ELSE os_name END,
+               device_type = CASE WHEN ? = 1 THEN ? ELSE device_type END,
                hostname = CASE WHEN ? != '' THEN ? ELSE hostname END
            WHERE id = ? AND user_id = ?`
         ).run(
@@ -1323,8 +1357,10 @@ const server = http.createServer(async (req, res) => {
           nextPwdEnc,
           nextHasQuick,
           nextDesc,
-          String(body.osName || ''),
-          String(body.osName || ''),
+          osNameInput,
+          osNameInput,
+          shouldUpdateType,
+          deviceType,
           String(body.hostname || ''),
           String(body.hostname || ''),
           existing.id,
@@ -1336,8 +1372,8 @@ const server = http.createServer(async (req, res) => {
       const initialOnline = isHostWsOnline(remoteId) ? 1 : 0;
       const ins = db
         .prepare(
-          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, device_type, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           user.id,
@@ -1347,7 +1383,8 @@ const server = http.createServer(async (req, res) => {
           pwd ? encryptText(pwd) : '',
           pwd ? 1 : 0,
           String(body.description || ''),
-          String(body.osName || 'Windows'),
+          osNameInput || (deviceType === 'android' ? 'Android' : deviceType === 'ios' ? 'iOS' : 'Windows'),
+          deviceType,
           String(body.hostname || name),
           initialOnline,
           now,
@@ -1366,7 +1403,9 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { code: 'INVALID_DEVICE_ID', message: '无效本机设备 ID' });
       }
       const hostname = String(body.hostname || '').trim() || `设备 ${remoteId.slice(-4)}`;
-      const osName = String(body.osName || 'Windows').trim();
+      const osName = String(body.osName || '').trim();
+      const deviceType = normalizeDeviceType(body.deviceType, osName);
+      const effectiveOsName = osName || (deviceType === 'android' ? 'Android' : deviceType === 'ios' ? 'iOS' : 'Windows');
       const syncQuickPassword = Boolean(body.syncQuickPassword);
       const quickPassword = String(body.quickPassword || '').trim();
       const now = new Date().toISOString();
@@ -1382,11 +1421,11 @@ const server = http.createServer(async (req, res) => {
         const nextHasQuick = syncQuickPassword ? (quickPassword ? 1 : 0) : existing.has_quick_access;
         db.prepare(
           `UPDATE devices
-           SET hostname = ?, os_name = ?, is_online = 1, last_seen_at = ?,
+           SET hostname = ?, os_name = ?, device_type = ?, is_online = 1, last_seen_at = ?,
                quick_password_enc = ?, has_quick_access = ?
            WHERE id = ? AND user_id = ?`
-        ).run(hostname, osName, now, nextPwdEnc, nextHasQuick, existing.id, user.id);
-        return sendJson(res, 200, { ok: true, id: existing.id, action: 'updated' });
+        ).run(hostname, effectiveOsName, deviceType, now, nextPwdEnc, nextHasQuick, existing.id, user.id);
+        return sendJson(res, 200, { ok: true, id: existing.id, action: 'updated', deviceType });
       }
 
       let defaultGroup = db
@@ -1401,8 +1440,8 @@ const server = http.createServer(async (req, res) => {
 
       const ins = db
         .prepare(
-          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, 1, ?, ?)`
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, device_type, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1, ?, ?)`
         )
         .run(
           user.id,
@@ -1411,12 +1450,13 @@ const server = http.createServer(async (req, res) => {
           remoteId,
           quickPassword ? encryptText(quickPassword) : '',
           quickPassword ? 1 : 0,
-          osName,
+          effectiveOsName,
+          deviceType,
           hostname,
           now,
           now
         );
-      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid), action: 'registered' });
+      return sendJson(res, 201, { ok: true, id: Number(ins.lastInsertRowid), action: 'registered', deviceType });
     }
 
     // Lossless merge of guest local devices on login (never overwrites existing cloud entries)
@@ -1445,10 +1485,12 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const pwd = String(item?.quickPassword || '').trim();
+        const itemOs = String(item?.osName || '').trim();
+        const itemType = normalizeDeviceType(item?.deviceType, itemOs);
         const initialOnline = isHostWsOnline(remoteId) ? 1 : 0;
         db.prepare(
-          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, hostname, is_online, last_seen_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO devices (user_id, group_id, name, remote_id, quick_password_enc, has_quick_access, description, os_name, device_type, hostname, is_online, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(
           user.id,
           groupId,
@@ -1457,7 +1499,8 @@ const server = http.createServer(async (req, res) => {
           pwd ? encryptText(pwd) : '',
           pwd ? 1 : 0,
           String(item?.description || ''),
-          String(item?.osName || 'Windows'),
+          itemOs || (itemType === 'android' ? 'Android' : itemType === 'ios' ? 'iOS' : 'Windows'),
+          itemType,
           name,
           initialOnline,
           now,
@@ -1915,7 +1958,7 @@ const server = http.createServer(async (req, res) => {
 
         const rows = db
           .prepare(
-            `SELECT d.id, d.name, d.remote_id, d.has_quick_access, d.os_name, d.hostname, d.is_online, d.last_seen_at, d.created_at,
+            `SELECT d.id, d.name, d.remote_id, d.has_quick_access, d.os_name, d.device_type, d.hostname, d.is_online, d.last_seen_at, d.created_at,
                     u.username as owner_username, u.email as owner_email, g.name as group_name
              FROM devices d
              JOIN users u ON d.user_id = u.id
@@ -1925,8 +1968,17 @@ const server = http.createServer(async (req, res) => {
              LIMIT ? OFFSET ?`
           )
           .all(...params, pageSize, offset);
+        const devices = rows.map((r) => {
+          const wsLive = isHostWsOnline(r.remote_id);
+          return {
+            ...r,
+            deviceType: r.device_type || 'windows',
+            isOnline: Boolean(r.is_online) || wsLive,
+            mobileReady: wsLive,
+          };
+        });
         return sendJson(res, 200, {
-          devices: rows,
+          devices,
           pagination: { page, pageSize, total, totalPages: Math.max(1, Math.ceil(total / pageSize)) },
         });
       }

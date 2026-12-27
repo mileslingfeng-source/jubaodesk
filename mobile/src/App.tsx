@@ -41,6 +41,8 @@ import {
 } from './lib/api';
 import { MobileAuthSheet } from './components/MobileAuthSheet';
 import { MobileRemoteSession } from './components/MobileRemoteSession';
+import { MobileHostPanel } from './components/MobileHostPanel';
+import { IosLaserOverlay } from './components/IosLaserOverlay';
 import type {
   ActiveSessionRow,
   AuthUser,
@@ -99,6 +101,7 @@ function compareSemver(a: string, b: string): number {
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('remote');
+  const [remoteSubTab, setRemoteSubTab] = useState<'control' | 'host'>('control');
   const [prefs, setPrefs] = useState<MobilePrefs>(loadPrefs);
   const [recents, setRecents] = useState<RecentItem[]>(loadRecents);
   const [toast, setToast] = useState<{ msg: string; type: ToastType } | null>(null);
@@ -679,6 +682,52 @@ export default function App() {
         {/* TAB 1: REMOTE */}
         {tab === 'remote' && (
           <div className="mx-auto max-w-lg space-y-4">
+            {/* Left-aligned segmented switcher: 控电脑 / 手机被控 */}
+            <div className="flex items-center justify-start">
+              <div className="inline-flex items-center gap-1 rounded-2xl border border-slate-200/80 bg-white p-1 shadow-xs dark:border-white/10 dark:bg-[#11192B]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemoteSubTab('control');
+                    triggerHaptic();
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    remoteSubTab === 'control'
+                      ? 'bg-[#2563EB] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span>控电脑</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRemoteSubTab('host');
+                    triggerHaptic();
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-colors ${
+                    remoteSubTab === 'host'
+                      ? 'bg-[#2563EB] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5" />
+                  <span>手机被控</span>
+                </button>
+              </div>
+            </div>
+
+            {remoteSubTab === 'host' ? (
+              <MobileHostPanel
+                user={user}
+                onShowToast={showToast}
+                onDeviceSynced={() => {
+                  fetchCloudData().catch(() => {});
+                }}
+              />
+            ) : (
+              <>
             <section className="rounded-3xl border border-slate-200/80 bg-white p-4 shadow-xs dark:border-white/10 dark:bg-[#11192B]">
               <div className="flex items-center justify-between">
                 <h2 className="text-[15px] font-bold text-slate-900 dark:text-white">控制远程设备</h2>
@@ -838,6 +887,8 @@ export default function App() {
                 </div>
               )}
             </section>
+              </>
+            )}
           </div>
         )}
 
@@ -1655,6 +1706,9 @@ export default function App() {
           </form>
         </div>
       )}
+
+      {/* iOS Real-time Laser Guidance Overlay */}
+      <IosLaserOverlay />
 
       {/* Toast */}
       {toast && (

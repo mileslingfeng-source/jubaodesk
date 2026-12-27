@@ -374,7 +374,9 @@ export function attachMobileWsRelay(
           `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
       );
 
-      const conn = new WsConn(socket, { role, deviceId });
+      const rawDeviceType = String(url.searchParams.get('deviceType') || '').trim().toLowerCase();
+      const deviceType = ['windows', 'android', 'ios'].includes(rawDeviceType) ? rawDeviceType : 'windows';
+      const conn = new WsConn(socket, role === 'host' ? { role, deviceId, deviceType } : { role, deviceId });
       if (head && head.length > 0) conn._onData(head);
 
       if (role === 'host') {
@@ -448,7 +450,13 @@ export function attachMobileWsRelay(
         host.peer = conn;
         conn.peer = host;
         const iceServers = typeof getIceServers === 'function' ? getIceServers(deviceId) : [];
-        conn.sendText({ type: 'connected', deviceId, mode, iceServers });
+        conn.sendText({
+          type: 'connected',
+          deviceId,
+          mode,
+          hostType: host.meta.deviceType || 'windows',
+          iceServers,
+        });
         host.sendText({ type: 'session_start', mode, quality, clientName, iceServers });
 
         conn.onText = (txt) => {

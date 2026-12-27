@@ -104,10 +104,12 @@ jobs:
           P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
           PROVISION_BASE64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
+          EXT_PROVISION_BASE64: ${{ secrets.APPLE_EXT_PROVISION_PROFILE_BASE64 }}
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           if [ -z "$P12_BASE64" ] || [ -z "$PROVISION_BASE64" ] || [ -z "$TEAM_ID" ]; then
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "has_ext_pp=false" >> "$GITHUB_OUTPUT"
             echo "Apple Ad-Hoc secrets not set; building Unsigned Sideloadable .ipa (compatible with Sideloadly/AltStore/TrollStore)"
             exit 0
           fi
@@ -133,6 +135,21 @@ jobs:
           PP_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" /dev/stdin <<< "$PP_PLIST")
           cp "$PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$PP_UUID".mobileprovision
 
+          if [ -n "$EXT_PROVISION_BASE64" ]; then
+            EXT_PP_PATH=$RUNNER_TEMP/adhoc_ext.mobileprovision
+            echo "$EXT_PROVISION_BASE64" | base64 --decode > "$EXT_PP_PATH"
+            EXT_PP_PLIST=$(security cms -D -i "$EXT_PP_PATH")
+            EXT_PP_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< "$EXT_PP_PLIST")
+            EXT_PP_NAME=$(/usr/libexec/PlistBuddy -c "Print Name" /dev/stdin <<< "$EXT_PP_PLIST")
+            cp "$EXT_PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$EXT_PP_UUID".mobileprovision
+            echo "has_ext_pp=true" >> "$GITHUB_OUTPUT"
+            echo "ext_pp_name=$EXT_PP_NAME" >> "$GITHUB_OUTPUT"
+            echo "Imported Broadcast Extension Provisioning Profile: $EXT_PP_NAME ($EXT_PP_UUID)"
+          else
+            echo "has_ext_pp=false" >> "$GITHUB_OUTPUT"
+            echo "APPLE_EXT_PROVISION_PROFILE_BASE64 not set; skipping BroadcastUpload extension for Ad-Hoc build"
+          fi
+
           echo "signed=true" >> "$GITHUB_OUTPUT"
           echo "pp_uuid=$PP_UUID" >> "$GITHUB_OUTPUT"
           echo "pp_name=$PP_NAME" >> "$GITHUB_OUTPUT"
@@ -144,8 +161,16 @@ jobs:
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           BUNDLE_ID: ${{ github.event.inputs.bundle_id || secrets.IOS_BUNDLE_ID || 'com.jubaodesk.mobile' }}
           PP_NAME: ${{ steps.signing.outputs.pp_name }}
+          HAS_EXT_PP: ${{ steps.signing.outputs.has_ext_pp }}
+          EXT_PP_NAME: ${{ steps.signing.outputs.ext_pp_name }}
           VERSION_NAME: ${{ steps.ver.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
+          if [ "$HAS_EXT_PP" = "true" ]; then
+            gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj --no-document
+            ruby ../scripts/ios_add_broadcast_extension.rb "$PWD"
+          fi
+
           python3 - <<'PY'
           import os, re
           pbx_path = "ios/App/App.xcodeproj/project.pbxproj"
@@ -179,6 +204,12 @@ jobs:
             -archivePath "$RUNNER_TEMP/JubaoDesk.xcarchive" \
             archive
 
+          EXT_PROFILE_ENTRY=""
+          if [ "$HAS_EXT_PP" = "true" ]; then
+            EXT_PROFILE_ENTRY="    <key>${BUNDLE_ID}.BroadcastUpload</key>
+              <string>${EXT_PP_NAME}</string>"
+          fi
+
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -194,6 +225,7 @@ jobs:
             <dict>
               <key>${BUNDLE_ID}</key>
               <string>${PP_NAME}</string>
+          ${EXT_PROFILE_ENTRY}
             </dict>
             <key>stripSwiftSymbols</key>
             <true/>
@@ -216,7 +248,11 @@ jobs:
         env:
           BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.jubaodesk.mobile' }}
           VERSION_NAME: ${{ steps.ver.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
+          gem list -i xcodeproj >/dev/null 2>&1 || gem install xcodeproj --no-document
+          ruby ../scripts/ios_add_broadcast_extension.rb "$PWD"
+
           python3 - <<'PY'
           import os, re
           pbx_path = "ios/App/App.xcodeproj/project.pbxproj"

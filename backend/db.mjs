@@ -52,6 +52,7 @@ db.exec(`
     has_quick_access INTEGER NOT NULL DEFAULT 0,
     description TEXT DEFAULT '',
     os_name TEXT DEFAULT 'Windows',
+    device_type TEXT NOT NULL DEFAULT 'windows',
     hostname TEXT DEFAULT '',
     is_online INTEGER NOT NULL DEFAULT 0,
     last_seen_at TEXT NOT NULL,
@@ -131,6 +132,7 @@ db.exec(`
     remote_id TEXT PRIMARY KEY,
     pwd_hash TEXT NOT NULL,
     host_secret_hash TEXT NOT NULL DEFAULT '',
+    device_type TEXT NOT NULL DEFAULT 'windows',
     updated_at TEXT NOT NULL
   );
 `);
@@ -147,6 +149,17 @@ for (const sql of [
     db.exec(sql);
   } catch {
     // column already exists
+  }
+}
+
+// Idempotent PRAGMA table_info migration for device_type on existing DBs
+for (const [tableName, alterSql] of [
+  ['devices', "ALTER TABLE devices ADD COLUMN device_type TEXT NOT NULL DEFAULT 'windows'"],
+  ['device_auth_hashes', "ALTER TABLE device_auth_hashes ADD COLUMN device_type TEXT NOT NULL DEFAULT 'windows'"],
+]) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!cols.some((c) => c.name === 'device_type')) {
+    db.exec(alterSql);
   }
 }
 

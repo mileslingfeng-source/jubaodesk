@@ -58,6 +58,14 @@ const api = {
   hudSetCollapsed: (collapsed: boolean) => ipcRenderer.invoke('hud:set-collapsed', collapsed),
   hudShowMain: () => ipcRenderer.invoke('hud:show-main'),
   hudDisconnect: () => ipcRenderer.invoke('hud:disconnect'),
+  phoneViewerGetState: () => ipcRenderer.invoke('phone-viewer:get-state'),
+  phoneViewerReconnect: () => ipcRenderer.invoke('phone-viewer:reconnect'),
+  phoneViewerClose: () => ipcRenderer.invoke('phone-viewer:close'),
+  onPhoneViewerState: (cb: (state: unknown) => void) => {
+    const listener = (_e: unknown, state: unknown) => cb(state);
+    ipcRenderer.on('phone-viewer:state', listener);
+    return () => ipcRenderer.removeListener('phone-viewer:state', listener);
+  },
   onHudState: (cb: (state: unknown) => void) => {
     const listener = (_e: unknown, state: unknown) => cb(state);
     ipcRenderer.on('hud:state', listener);

@@ -1,0 +1,16 @@
+{
+  "name": "jubaodesk-android-host",
+  "version": "1.0.0",
+  "description": "JubaoDesk native Android MediaProjection + Accessibility remote host plugin for Capacitor 6",
+  "main": "src/index.ts",
+  "module": "src/index.ts",
+  "types": "src/index.ts",
+  "capacitor": {
+    "android": {
+      "src": "android"
+    }
+  },
+  "peerDependencies": {
+    "@capacitor/core": "^6.0.0"
+  }
+}

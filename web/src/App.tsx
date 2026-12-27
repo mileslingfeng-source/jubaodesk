@@ -16,8 +16,8 @@ const ADMIN_HASH = (import.meta.env.VITE_ADMIN_HASH || '#jb-ops-console').trim()
 
 const DOWNLOAD_CATALOG: Record<string, { href: string; fileName: string; bytesSize: number }> = {
   'win-x64': {
-    href: '/download/JubaoDesk-Setup-1.8.8-x64.exe',
-    fileName: 'JubaoDesk-Setup-1.8.8-x64.exe',
+    href: '/download/JubaoDesk-Setup-1.9.0-x64.exe',
+    fileName: 'JubaoDesk-Setup-1.9.0-x64.exe',
     bytesSize: 139690000,
   },
 };
@@ -28,7 +28,7 @@ export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname || '/');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.8.8 (x64)', size: '133.2 MB' }]);
+  const [bag, setBag] = useState<BagItem[]>([{ id: 'win-x64', name: 'Windows 专业版 v1.9.0 (x64)', size: '133.2 MB' }]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -161,7 +161,7 @@ export default function App() {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                version: '1.8.8',
+                version: '1.9.0',
                 fileName: entry.fileName,
                 bytesSize: entry.bytesSize,
                 referrer: document.referrer || '',

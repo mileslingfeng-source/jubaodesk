@@ -24,6 +24,7 @@ import { MobileRemoteHost } from './mobile-host';
 
 let mainWindow: BrowserWindow | null = null;
 let hudWindow: BrowserWindow | null = null;
+let phoneViewerWindow: BrowserWindow | null = null;
 let webrtcWindow: BrowserWindow | null = null;
 let webrtcReady = false;
 let pendingWebRtcCmds: Array<Record<string, unknown>> = [];
@@ -39,7 +40,17 @@ type ActiveHudSession = {
   startedAt: number;
   pid?: number;
 };
+type ActivePhoneSession = {
+  remoteId: string;
+  alias: string;
+  targetType: 'android' | 'ios';
+  mode: 'desktop' | 'file' | 'view';
+  sessionTicket: string;
+  passwordHash: string;
+  apiBase: string;
+};
 let activeHudSession: ActiveHudSession | null = null;
+let activePhoneSession: ActivePhoneSession | null = null;
 const HUD_EXPANDED_W = 286;
 const HUD_COLLAPSED_W = 34;
 const HUD_HEIGHT = 60;
@@ -132,6 +143,109 @@ function closeSessionHud(): void {
     hudWindow.close();
   }
   hudWindow = null;
+}
+
+function getSafePhoneViewerState() {
+  if (!activePhoneSession) return null;
+  return {
+    remoteId: activePhoneSession.remoteId,
+    alias: activePhoneSession.alias,
+    targetType: activePhoneSession.targetType,
+    mode: activePhoneSession.mode,
+    sessionTicket: activePhoneSession.sessionTicket,
+    apiBase: activePhoneSession.apiBase,
+  };
+}
+
+function closePhoneViewerWindow(): void {
+  activePhoneSession = null;
+  if (phoneViewerWindow && !phoneViewerWindow.isDestroyed()) {
+    try {
+      phoneViewerWindow.close();
+    } catch {
+      // ignore
+    }
+  }
+  phoneViewerWindow = null;
+}
+
+function openPhoneViewerWindow(session: ActivePhoneSession): void {
+  activePhoneSession = session;
+  const safePayload = getSafePhoneViewerState();
+  const winTitle = `JubaoDesk · ${session.alias} (${session.targetType === 'ios' ? 'iOS' : 'Android'})`;
+  if (phoneViewerWindow && !phoneViewerWindow.isDestroyed()) {
+    phoneViewerWindow.setTitle(winTitle);
+    if (safePayload) {
+      phoneViewerWindow.webContents.send('phone-viewer:state', safePayload);
+    }
+    if (phoneViewerWindow.isMinimized()) phoneViewerWindow.restore();
+    phoneViewerWindow.show();
+    phoneViewerWindow.focus();
+    return;
+  }
+
+  const iconPath = resolveAppIconPath();
+  const winIcon = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : undefined;
+  phoneViewerWindow = new BrowserWindow({
+    width: 500,
+    height: 840,
+    minWidth: 380,
+    minHeight: 560,
+    title: winTitle,
+    icon: winIcon,
+    autoHideMenuBar: true,
+    backgroundColor: '#020617',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      devTools: Boolean(process.env.VITE_DEV_SERVER_URL),
+    },
+  });
+
+  phoneViewerWindow.setMenuBarVisibility(false);
+  try {
+    phoneViewerWindow.removeMenu();
+  } catch {
+    // ignore
+  }
+
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    phoneViewerWindow.webContents.on('before-input-event', (event, input) => {
+      const key = (input.key || '').toLowerCase();
+      if (
+        key === 'f12' ||
+        ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c'))
+      ) {
+        event.preventDefault();
+      }
+    });
+    phoneViewerWindow.webContents.on('devtools-opened', () => {
+      phoneViewerWindow?.webContents.closeDevTools();
+    });
+  }
+
+  phoneViewerWindow.once('ready-to-show', () => {
+    phoneViewerWindow?.show();
+    phoneViewerWindow?.focus();
+    const cur = getSafePhoneViewerState();
+    if (cur) phoneViewerWindow?.webContents.send('phone-viewer:state', cur);
+  });
+  phoneViewerWindow.on('closed', () => {
+    phoneViewerWindow = null;
+    activePhoneSession = null;
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    const sep = devUrl.includes('?') ? '&' : '?';
+    phoneViewerWindow.loadURL(`${devUrl}${sep}view=phone-viewer`);
+  } else {
+    phoneViewerWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      query: { view: 'phone-viewer' },
+    });
+  }
 }
 
 function openSessionHud(session: ActiveHudSession): void {
@@ -370,14 +484,22 @@ async function connectRemoteSession(payload: {
   }
 
   // Pre-connect password verification: validate BEFORE opening any remote control window
+  const pwdHash = hashDevicePassword(cleanId, pwd);
+  let targetType: 'windows' | 'android' | 'ios' = 'windows';
+  let hostOnline: boolean | undefined;
+  let sessionTicket = '';
   try {
-    const check = await backendFetch<{ ok?: boolean; verified?: boolean | null; message?: string }>(
-      '/api/v1/devices/verify-password',
-      {
-        method: 'POST',
-        body: { remoteId: cleanId, passwordHash: hashDevicePassword(cleanId, pwd) },
-      }
-    );
+    const check = await backendFetch<{
+      ok?: boolean;
+      verified?: boolean | null;
+      message?: string;
+      targetType?: string;
+      hostOnline?: boolean;
+      sessionTicket?: string;
+    }>('/api/v1/devices/verify-password', {
+      method: 'POST',
+      body: { remoteId: cleanId, passwordHash: pwdHash, mode: payload.mode },
+    });
     if (check.status === 429 || check.data?.verified === false) {
       return {
         ok: false,
@@ -385,8 +507,58 @@ async function connectRemoteSession(payload: {
         history: loadStore().history,
       };
     }
+    if (check.data?.targetType === 'android' || check.data?.targetType === 'ios') {
+      targetType = check.data.targetType;
+    }
+    hostOnline = check.data?.hostOnline;
+    sessionTicket = String(check.data?.sessionTicket || '');
   } catch {
-    // non-fatal network fallback
+    // non-fatal network fallback for PC-to-PC
+  }
+
+  // Mobile target branch: open built-in PhoneRemoteViewer window (never launch native PC engine)
+  if (targetType === 'android' || targetType === 'ios') {
+    if (hostOnline === false) {
+      return {
+        ok: false,
+        error: '目标手机当前未开启被控或已离线，请在手机端打开「允许被控」后重试',
+        history: loadStore().history,
+      };
+    }
+    if (!sessionTicket) {
+      return {
+        ok: false,
+        error: '无法建立加密连接通道，请稍后重试',
+        history: loadStore().history,
+      };
+    }
+    const alias = String(payload.alias || '').trim() || `设备 ${cleanId.slice(-4)}`;
+    const store = loadStore();
+    store.history = [
+      { id: cleanId, alias, mode: payload.mode, lastConnectedAt: new Date().toISOString() },
+      ...store.history.filter((item) => item.id !== cleanId),
+    ].slice(0, 12);
+    saveStore(store);
+
+    if (store.authToken) {
+      backendFetch('/api/v1/sessions', {
+        method: 'POST',
+        token: store.authToken,
+        body: { sourceDeviceId: localId, targetDeviceId: cleanId, targetName: alias, mode: payload.mode },
+      }).catch(() => {});
+    }
+
+    openPhoneViewerWindow({
+      remoteId: cleanId,
+      alias,
+      targetType,
+      mode: payload.mode,
+      sessionTicket,
+      passwordHash: pwdHash,
+      apiBase: getBackendApiUrl(),
+    });
+    if (rebuildTrayMenuFn) rebuildTrayMenuFn().catch(() => {});
+    return { ok: true, history: loadStore().history };
   }
 
   // Outgoing controller side NEVER opens the floating HUD (HUD is controlled-side only)
@@ -509,7 +681,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
-        version: app.getVersion() || '1.8.8',
+        version: app.getVersion() || '1.9.0',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -607,7 +779,7 @@ function pollIncomingRemoteSession(): void {
 
 app.whenReady().then(async () => {
   const initPrefs = getPreferences();
-  desktopTelemetry.init(app.getVersion() || '1.8.8', initPrefs.telemetryOptIn);
+  desktopTelemetry.init(app.getVersion() || '1.9.0', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -642,7 +814,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.8',
+    getAppVersion: () => app.getVersion() || '1.9.0',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -703,6 +875,7 @@ app.on('before-quit', () => {
     incomingPollTimer = null;
   }
   stopWebRtcHostWindow();
+  closePhoneViewerWindow();
   closeSessionHud();
   desktopTelemetry.flush(true).catch(() => {});
 });
@@ -757,7 +930,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.8',
+    version: app.getVersion() || '1.9.0',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -774,7 +947,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.8';
+  const currentVersion = app.getVersion() || '1.9.0';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
@@ -938,6 +1111,46 @@ ipcMain.handle('hud:disconnect', () => {
     }
   }
   rotateRandomPasswordIfNeeded().catch(() => {});
+  return true;
+});
+
+ipcMain.handle('phone-viewer:get-state', () => {
+  return getSafePhoneViewerState();
+});
+
+ipcMain.handle('phone-viewer:reconnect', async () => {
+  if (!activePhoneSession) {
+    return { ok: false, error: '当前没有可重连的手机会话' };
+  }
+  const res = await backendFetch<{
+    ok?: boolean;
+    verified?: boolean | null;
+    hostOnline?: boolean;
+    sessionTicket?: string;
+    message?: string;
+  }>('/api/v1/devices/verify-password', {
+    method: 'POST',
+    body: {
+      remoteId: activePhoneSession.remoteId,
+      passwordHash: activePhoneSession.passwordHash,
+      mode: activePhoneSession.mode,
+    },
+  });
+  if (!res.ok || res.data?.verified === false) {
+    return { ok: false, error: res.data?.message || '重新验证连接失败，请核对手机端密码后重试' };
+  }
+  if (res.data?.hostOnline === false) {
+    return { ok: false, error: '目标手机当前已离线，请确认手机端保持「允许被控」开启' };
+  }
+  if (!res.data?.sessionTicket) {
+    return { ok: false, error: '无法刷新加密会话凭据，请稍后重试' };
+  }
+  activePhoneSession.sessionTicket = res.data.sessionTicket;
+  return { ok: true, sessionTicket: res.data.sessionTicket };
+});
+
+ipcMain.handle('phone-viewer:close', () => {
+  closePhoneViewerWindow();
   return true;
 });
 

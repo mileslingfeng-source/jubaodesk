@@ -16,8 +16,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run Backend Telemetry, Guardian & Security Unit Tests
-        run: node --test backend/telemetry.test.mjs backend/guardian.test.mjs backend/security.test.mjs
+      - name: Run Backend Telemetry, Guardian, Security & Mobile Control Unit Tests
+        run: node --test backend/telemetry.test.mjs backend/guardian.test.mjs backend/security.test.mjs backend/mobile-control.test.mjs
 
       - name: Static Guard (UTF-8, Dark-Mode Contrast & Zero-Secret Scan)
         run: |

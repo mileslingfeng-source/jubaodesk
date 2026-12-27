@@ -31,8 +31,18 @@ export interface ManagedDevice {
   isFavorite?: boolean;
   description?: string;
   osName?: string;
+  deviceType?: 'windows' | 'android' | 'ios';
   isOnline: boolean;
   lastSeenAt: string;
+}
+
+export interface PhoneViewerSessionState {
+  remoteId: string;
+  alias: string;
+  targetType: 'android' | 'ios';
+  mode: 'desktop' | 'file' | 'view';
+  sessionTicket: string;
+  apiBase: string;
 }
 
 export interface ActiveSessionRow {
@@ -241,6 +251,10 @@ declare global {
       hudSetCollapsed: (collapsed: boolean) => Promise<boolean>;
       hudShowMain: () => Promise<boolean>;
       hudDisconnect: () => Promise<boolean>;
+      phoneViewerGetState: () => Promise<PhoneViewerSessionState | null>;
+      phoneViewerReconnect: () => Promise<{ ok: boolean; sessionTicket?: string; error?: string }>;
+      phoneViewerClose: () => Promise<boolean>;
+      onPhoneViewerState?: (cb: (state: PhoneViewerSessionState) => void) => () => void;
       onHudState?: (cb: (state: ActiveRemoteHudState) => void) => () => void;
       onPasswordRotated?: (cb: (nextPwd: string) => void) => () => void;
       onAppToast?: (cb: (msg: string) => void) => () => void;

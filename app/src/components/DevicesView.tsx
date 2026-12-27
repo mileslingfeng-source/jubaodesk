@@ -4,6 +4,7 @@ import {
   Plus,
   Search,
   Monitor,
+  Smartphone,
   Zap,
   Trash2,
   Eye,
@@ -502,10 +503,30 @@ export function DevicesView({ data, onToast, onUnauthorized, onConnect }: Props)
                         >
                           <Star className={`h-3.5 w-3.5 ${dev.isFavorite ? 'fill-amber-400 text-amber-400' : ''}`} />
                         </button>
-                        <Monitor className={`h-4 w-4 shrink-0 ${isSelf ? 'text-emerald-500 dark:text-emerald-400' : 'text-blue-600 dark:text-sky-400'}`} />
+                        {dev.deviceType === 'android' || dev.deviceType === 'ios' ? (
+                          <Smartphone
+                            className={`h-4 w-4 shrink-0 ${
+                              dev.deviceType === 'android'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-sky-600 dark:text-sky-400'
+                            }`}
+                          />
+                        ) : (
+                          <Monitor className={`h-4 w-4 shrink-0 ${isSelf ? 'text-emerald-500 dark:text-emerald-400' : 'text-blue-600 dark:text-sky-400'}`} />
+                        )}
                         <div>
                           <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-white">
                             <span>{dev.name}</span>
+                            {dev.deviceType === 'android' && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                                Android
+                              </span>
+                            )}
+                            {dev.deviceType === 'ios' && (
+                              <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-500/20 dark:text-sky-300">
+                                iOS
+                              </span>
+                            )}
                             {isSelf && (
                               <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-sky-500/20 dark:text-sky-300">
                                 此设备
