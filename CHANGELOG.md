@@ -4,6 +4,17 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.8.6] — 2026-12-27 (WebRTC Hardening & Stability)
+
+### Fixed & Hardened
+- **WebRTC DataChannel Input Whitelist (`app/electron/mobile-host.ts`)**: Enforced strict `INPUT_EVENT_TYPES` whitelist (`move`, `click`, `mousedown`, `mouseup`, `wheel`, `hotkey`, `text`) on `handleRemoteInput`, blocking any control/signaling message injection over DataChannel.
+- **Race & Fallback Lifecycle Hardening (`app/electron/mobile-host.ts`, `app/electron/webrtc-host.html`, `mobile/src/components/MobileRemoteSession.tsx`)**:
+  - Guarded `desktopCapturer.getSources` with generation counter (`wgcGeneration`) and restricted `frame_ack` WGC scheduling strictly to active JPEG fallback sessions.
+  - Added 4-second ICE `disconnected` grace timer on both PC and mobile for smooth fallback to JPEG on transient network drops, and ensured `closeWebRtc()` fully tears down `RTCPeerConnection`/`RTCDataChannel` when binary fallback frames arrive.
+  - Bound `<video onresize>` for dynamic resolution updates and constrained `<video>` with `max-h-dvh max-w-screen object-contain` to prevent viewport overflow on iOS WKWebView.
+
+---
+
 ## [v1.8.5] — 2026-12-27 (WebRTC H.264 Hardware Streaming)
 
 ### Added & Upgraded

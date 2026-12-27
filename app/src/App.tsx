@@ -38,7 +38,7 @@ export default function App() {
   const [quickPwd, setQuickPwd] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [autoLaunch, setAutoLaunch] = useState(false);
-  const [appVersion, setAppVersion] = useState('1.8.5');
+  const [appVersion, setAppVersion] = useState('1.8.6');
 
   useEffect(() => {
     window.jubaodesk

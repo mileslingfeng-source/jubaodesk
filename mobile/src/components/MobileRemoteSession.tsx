@@ -513,8 +513,17 @@ export function MobileRemoteSession({
 
     let pendingIce: RTCIceCandidateInit[] = [];
     let remoteOfferApplied = false;
+    let iceDisconnectTimer: number | null = null;
+
+    const clearIceDisconnectTimer = () => {
+      if (iceDisconnectTimer !== null) {
+        window.clearTimeout(iceDisconnectTimer);
+        iceDisconnectTimer = null;
+      }
+    };
 
     const closeWebRtc = () => {
+      clearIceDisconnectTimer();
       remoteOfferApplied = false;
       pendingIce = [];
       if (dcRef.current) {
@@ -535,6 +544,9 @@ export function MobileRemoteSession({
       }
       if (videoRef.current) {
         try {
+          videoRef.current.onloadedmetadata = null;
+          videoRef.current.onplaying = null;
+          videoRef.current.onresize = null;
           videoRef.current.srcObject = null;
         } catch {
           // ignore
@@ -583,6 +595,11 @@ export function MobileRemoteSession({
           };
           v.onloadedmetadata = markLive;
           v.onplaying = markLive;
+          v.onresize = () => {
+            if (!closed && v.videoWidth > 0 && v.videoHeight > 0) {
+              setFrameSize({ w: v.videoWidth, h: v.videoHeight });
+            }
+          };
           v.play().then(markLive).catch(() => {});
         };
 
@@ -599,7 +616,23 @@ export function MobileRemoteSession({
 
         pc.oniceconnectionstatechange = () => {
           if (closed || pcRef.current !== pc) return;
-          if (pc.iceConnectionState === 'failed') {
+          const st = pc.iceConnectionState;
+          if (st === 'connected' || st === 'completed') {
+            clearIceDisconnectTimer();
+          } else if (st === 'disconnected') {
+            if (iceDisconnectTimer === null) {
+              iceDisconnectTimer = window.setTimeout(() => {
+                iceDisconnectTimer = null;
+                if (!closed && pcRef.current === pc && pc.iceConnectionState === 'disconnected') {
+                  closeWebRtc();
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'webrtc_fallback' }));
+                  }
+                }
+              }, 4000);
+            }
+          } else if (st === 'failed') {
+            clearIceDisconnectTimer();
             closeWebRtc();
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'webrtc_fallback' }));
@@ -639,9 +672,8 @@ export function MobileRemoteSession({
       if (evt.data instanceof Blob || evt.data instanceof ArrayBuffer) {
         gotFirstFrame = true;
         clearFirstFrameTimer();
-        if (useWebRtcRef.current) {
-          useWebRtcRef.current = false;
-          setUseWebRtc(false);
+        if (useWebRtcRef.current || pcRef.current) {
+          closeWebRtc();
         }
         // Explicitly tag MIME as image/jpeg and use latest-frame-wins offscreen decode
         const raw = evt.data;
@@ -1268,7 +1300,7 @@ export function MobileRemoteSession({
                 muted
                 style={fittedStyle}
                 aria-label="远程桌面实时画面"
-                className={`pointer-events-none ${useWebRtc ? 'block' : 'hidden'}`}
+                className={`pointer-events-none max-h-dvh max-w-screen object-contain ${useWebRtc ? 'block' : 'hidden'}`}
               />
               <canvas
                 ref={canvasRef}

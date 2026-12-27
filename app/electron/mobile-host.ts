@@ -207,6 +207,7 @@ const HOTKEY_MAP: Record<string, number[]> = {
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
 const LIVENESS_TIMEOUT_MS = 75_000;
+const INPUT_EVENT_TYPES = new Set(['move', 'click', 'mousedown', 'mouseup', 'wheel', 'hotkey', 'text']);
 
 export class MobileRemoteHost {
   private cb: MobileHostCallbacks;
@@ -302,6 +303,8 @@ export class MobileRemoteHost {
   }
 
   handleRemoteInput(msg: Record<string, unknown>): void {
+    const type = String(msg?.type || '');
+    if (!INPUT_EVENT_TYPES.has(type)) return;
     this.handleMessage(msg);
   }
 
@@ -598,8 +601,8 @@ export class MobileRemoteHost {
       this.clientSupportsAck = true;
       this.lastAckAt = Date.now();
       this.inFlightFrames = Math.max(0, this.inFlightFrames - 1);
-      // Immediately trigger next frame when pipe opens up (low-latency closed loop)
-      if (this.streaming && !this.captureReady && !this.wgcBusy) {
+      // Immediately trigger next frame when pipe opens up (JPEG fallback mode only)
+      if (this.streaming && this.jpegStarted && !this.webrtcActive && !this.captureReady && !this.wgcBusy) {
         this.scheduleWgcFrame(10);
       }
       return;
@@ -825,10 +828,11 @@ export class MobileRemoteHost {
 
     if (this.cb.onWebRtcStart) {
       logHost(`startStreaming WebRTC H.264 primary real=${realW}x${realH} quality=${this.streamQuality}`);
+      const gen = this.wgcGeneration;
       desktopCapturer
         .getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false })
         .then((sources) => {
-          if (!this.streaming) return;
+          if (!this.streaming || gen !== this.wgcGeneration) return;
           const primary = sources[0];
           if (!primary) {
             this.activateJpegFallback();
@@ -844,14 +848,14 @@ export class MobileRemoteHost {
           // Fallback to Frame-ACK JPEG if WebRTC ICE cannot establish within 6s
           this.webrtcFallbackTimer = setTimeout(() => {
             this.webrtcFallbackTimer = null;
-            if (this.streaming && !this.webrtcActive) {
+            if (this.streaming && gen === this.wgcGeneration && !this.webrtcActive) {
               this.cb.onWebRtcStop?.();
               this.activateJpegFallback();
             }
           }, 6000);
         })
         .catch(() => {
-          if (this.streaming) this.activateJpegFallback();
+          if (this.streaming && gen === this.wgcGeneration) this.activateJpegFallback();
         });
       return;
     }

@@ -13,6 +13,7 @@
   let dataChannel = null;
   let pendingIce = [];
   let remoteDescSet = false;
+  let disconnectTimer = null;
 
   const QUALITY_PRESETS = {
     speed: { maxBitrate: 950_000, maxFramerate: 24, scaleDown: 1.5 },
@@ -20,7 +21,15 @@
     best:  { maxBitrate: 4_500_000, maxFramerate: 60, scaleDown: 1.0 },
   };
 
+  function clearDisconnectTimer() {
+    if (disconnectTimer) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+  }
+
   function cleanup() {
+    clearDisconnectTimer();
     remoteDescSet = false;
     pendingIce = [];
     if (dataChannel) {
@@ -141,8 +150,20 @@
       if (!pc) return;
       const st = pc.iceConnectionState;
       if (st === 'connected' || st === 'completed') {
+        clearDisconnectTimer();
         window.jbRtc.sendState('connected');
+      } else if (st === 'disconnected') {
+        if (!disconnectTimer) {
+          disconnectTimer = setTimeout(() => {
+            disconnectTimer = null;
+            if (pc && pc.iceConnectionState === 'disconnected') {
+              cleanup();
+              window.jbRtc.sendState('failed', 'ice_disconnected_timeout');
+            }
+          }, 4000);
+        }
       } else if (st === 'failed' || st === 'closed') {
+        clearDisconnectTimer();
         window.jbRtc.sendState('failed', 'ice_' + st);
       }
     };
