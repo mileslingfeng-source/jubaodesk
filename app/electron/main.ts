@@ -509,7 +509,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
-        version: app.getVersion() || '1.8.7',
+        version: app.getVersion() || '1.8.8',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -607,7 +607,7 @@ function pollIncomingRemoteSession(): void {
 
 app.whenReady().then(async () => {
   const initPrefs = getPreferences();
-  desktopTelemetry.init(app.getVersion() || '1.8.7', initPrefs.telemetryOptIn);
+  desktopTelemetry.init(app.getVersion() || '1.8.8', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -642,7 +642,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.7',
+    getAppVersion: () => app.getVersion() || '1.8.8',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -757,7 +757,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.7',
+    version: app.getVersion() || '1.8.8',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -774,7 +774,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.7';
+  const currentVersion = app.getVersion() || '1.8.8';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;

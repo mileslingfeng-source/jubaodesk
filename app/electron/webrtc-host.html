@@ -72,8 +72,26 @@
   function boostSdpBitrate(sdp, startKbps, maxKbps) {
     try {
       const lines = String(sdp || '').split('\r\n');
-      const out = [];
+      const videoPts = new Set();
       let inVideo = false;
+      for (const line of lines) {
+        if (line.startsWith('m=video ')) {
+          inVideo = true;
+          continue;
+        }
+        if (line.startsWith('m=') && !line.startsWith('m=video ')) {
+          inVideo = false;
+        }
+        if (inVideo && line.startsWith('a=rtpmap:')) {
+          const m = /^a=rtpmap:(\d+)\s+([A-Za-z0-9-]+)\//.exec(line);
+          if (m && /^(h264|vp8|vp9|av1)$/i.test(m[2])) {
+            videoPts.add(m[1]);
+          }
+        }
+      }
+
+      const out = [];
+      inVideo = false;
       for (const line of lines) {
         if (line.startsWith('m=video ')) {
           inVideo = true;
@@ -83,11 +101,17 @@
         if (line.startsWith('m=') && !line.startsWith('m=video ')) {
           inVideo = false;
         }
-        if (inVideo && line.startsWith('a=fmtp:') && !line.includes('x-google-start-bitrate')) {
-          out.push(
-            `${line};x-google-min-bitrate=1200;x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`
-          );
-          continue;
+        if (
+          inVideo &&
+          line.startsWith('a=fmtp:') &&
+          !line.includes('apt=') &&
+          !line.includes('x-google-start-bitrate')
+        ) {
+          const fm = /^a=fmtp:(\d+)\s/.exec(line);
+          if (fm && videoPts.has(fm[1])) {
+            out.push(`${line};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`);
+            continue;
+          }
         }
         out.push(line);
       }
@@ -221,10 +245,14 @@
       const maxKbps = Math.round(preset.maxBitrate / 1000);
       const startKbps = Math.min(maxKbps, 3500);
       const boostedOffer = { type: offer.type, sdp: boostSdpBitrate(offer.sdp, startKbps, maxKbps) };
-      await pc.setLocalDescription(boostedOffer);
+      try {
+        await pc.setLocalDescription(boostedOffer);
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
       window.jbRtc.sendSignal({
         type: 'webrtc_offer',
-        sdp: pc.localDescription ? pc.localDescription.sdp : boostedOffer.sdp,
+        sdp: pc.localDescription ? pc.localDescription.sdp : offer.sdp,
       });
     } catch (err) {
       cleanup();

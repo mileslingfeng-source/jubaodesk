@@ -216,6 +216,7 @@ export class MobileRemoteHost {
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private livenessTimer: NodeJS.Timeout | null = null;
+  private prewarmTimer: NodeJS.Timeout | null = null;
   private lastActivityAt = 0;
   private reconnectDelayMs = 2000;
   private rxBuf: Buffer = Buffer.alloc(0);
@@ -265,6 +266,10 @@ export class MobileRemoteHost {
     this.stopped = true;
     this.stopStreaming(false);
     this.killInputHelper();
+    if (this.prewarmTimer) {
+      clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -407,6 +412,15 @@ export class MobileRemoteHost {
         this.connected = true;
         this.lastActivityAt = Date.now();
         this.reconnectDelayMs = 2000;
+        // Pre-warm Win32 input helper 1.5s after WSS handshake to eliminate first-click Add-Type compile lag
+        if (process.platform === 'win32' && !this.inputProc) {
+          if (this.prewarmTimer) clearTimeout(this.prewarmTimer);
+          this.prewarmTimer = setTimeout(() => {
+            this.prewarmTimer = null;
+            if (!this.stopped) this.ensureInputHelper();
+          }, 1500);
+          if (this.prewarmTimer.unref) this.prewarmTimer.unref();
+        }
         if (this.livenessTimer) clearInterval(this.livenessTimer);
         this.livenessTimer = setInterval(() => {
           if (!this.connected || !this.socket || this.socket.destroyed) return;

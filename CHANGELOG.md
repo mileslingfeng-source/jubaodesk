@@ -4,6 +4,15 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.8.8] — 2026-12-27 (WebRTC SDP RTX Fix, Channel Badge & Input Pre-Warm)
+
+### Fixed & Optimized
+- **WebRTC SDP Bitrate Boost Safety (`app/electron/webrtc-host.html`)**: Restricted `boostSdpBitrate` strictly to real video codec payload types (`H264`/`VP8`/`VP9`/`AV1`), skipped RTX/RED/FEC `apt=` lines, removed overly aggressive `x-google-min-bitrate=1200`, and added automatic fallback to native `offer` if `setLocalDescription(boostedOffer)` throws.
+- **Transport Channel Visibility (`mobile/src/components/MobileRemoteSession.tsx`)**: Added a compact `HD` (emerald, WebRTC hardware video) / `兼容` (amber, JPEG fallback) badge to the left of FPS in the top-left status pill so users and testers can immediately verify active hardware decoding on device.
+- **Zero First-Click Compile Lag (`app/electron/mobile-host.ts`)**: Pre-warmed the persistent Win32 PowerShell input helper 1.5 seconds after WSS handshake so the first mobile click executes immediately without waiting for `Add-Type` compilation.
+
+---
+
 ## [v1.8.7] — 2026-12-27 (Razor-Sharp Desktop Text & Zero-Delay Input)
 
 ### Fixed & Optimized

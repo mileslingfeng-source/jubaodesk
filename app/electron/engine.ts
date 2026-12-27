@@ -615,9 +615,9 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
 }
 
 function getClientUa(): string {
-  let ver = '1.8.7';
+  let ver = '1.8.8';
   try {
-    ver = app.getVersion() || '1.8.7';
+    ver = app.getVersion() || '1.8.8';
   } catch {
     // ignore
   }

@@ -1370,6 +1370,17 @@ export function MobileRemoteSession({
               : 'bg-rose-500'
           }`}
         />
+        {connState === 'streaming' && (
+          <span
+            className={`rounded px-1 py-0.5 text-[9px] leading-none font-bold tracking-wide ${
+              useWebRtc
+                ? 'bg-emerald-500/25 text-emerald-300'
+                : 'bg-amber-500/25 text-amber-300'
+            }`}
+          >
+            {useWebRtc ? 'HD' : '兼容'}
+          </span>
+        )}
         <span className="font-mono text-emerald-300">{fps} FPS</span>
         {latencyMs !== null && <span className="font-mono text-sky-300">{latencyMs}ms</span>}
         {isZoomed && (
