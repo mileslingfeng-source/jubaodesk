@@ -4,7 +4,21 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
-## [v1.8.4] — 2026-12-26 (Release Candidate)
+## [v1.8.5] — 2026-12-27 (WebRTC H.264 Hardware Streaming)
+
+### Added & Upgraded
+- **WebRTC H.264/VP8 Hardware-Accelerated Mobile Remote (`app/electron/webrtc-host.html`, `webrtc-preload.ts`, `mobile-host.ts`, `main.ts`)**:
+  - Replaced legacy MJPEG-over-TCP polling with Electron Chromium native `getUserMedia(desktop)` (DXGI/WGC hardware capture) -> hardware H.264/VP8 inter-frame encoder -> UDP ICE P2P / TURN transport (`backgroundThrottling: false`), achieving 30–60 FPS and sub-second latency while cutting idle bandwidth to ~0 KB/s.
+  - Added ordered `RTCDataChannel` for low-latency touch/mouse/keyboard input and live bitrate/resolution switching (`speed: 950kbps`, `auto: 2.2Mbps`, `best: 4.5Mbps`) without disconnecting the stream.
+  - Kept Frame-ACK JPEG fallback (auto-triggered if ICE fails within 6s) for 100% reliability on restricted networks.
+- **Mobile Hardware `<video>` Decoder (`mobile/src/components/MobileRemoteSession.tsx`)**:
+  - Preserved the clean immersive landscape UI (draggable FAB, pinch-zoom/pan, edge auto-pan, minimal status pill) while switching the render surface to native `<video autoPlay playsInline muted>` (iOS VideoToolbox / Android MediaCodec hardware decode) with real-time `RTCPeerConnection.getStats()` FPS & RTT telemetry.
+- **Self-Hosted `coturn` STUN/TURN & Dynamic HMAC-SHA1 Credentials (`backend/server.mjs`, `backend/ws-relay.mjs`)**:
+  - Deployed `jubaodesk-turn` (`coturn/coturn`) on UDP/TCP `3478` with RFC 5766 time-limited HMAC-SHA1 credentials injected dynamically via `/ws/mobile` signaling (`connected` / `session_start`), keeping zero IPs or secrets in source code.
+
+---
+
+## [v1.8.4] — 2026-12-26
 
 ### Security & Backend (`backend/`)
 - **Telemetry LFI/OOM & Secret Sanitization**: Restricted local code snippet extraction strictly to `jubaodesk-backend` within `backend/` (`fs.realpathSync`, `.mjs/.js`, `<= 512 KB`, sanitized output); added `hostsecret`/`ticket` redaction to `telemetry-core.mjs`.

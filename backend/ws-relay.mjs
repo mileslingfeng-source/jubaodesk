@@ -274,7 +274,7 @@ function defaultTrustedClientIp(req) {
 
 export function attachMobileWsRelay(
   server,
-  { verifyHostAuth, onHostStatusChange, onHostKeepalive, getClientIp } = {}
+  { verifyHostAuth, onHostStatusChange, onHostKeepalive, getClientIp, getIceServers } = {}
 ) {
   const resolveIp = typeof getClientIp === 'function' ? getClientIp : defaultTrustedClientIp;
   // Periodic keepalive ping
@@ -447,8 +447,9 @@ export function attachMobileWsRelay(
 
         host.peer = conn;
         conn.peer = host;
-        conn.sendText({ type: 'connected', deviceId, mode });
-        host.sendText({ type: 'session_start', mode, quality, clientName });
+        const iceServers = typeof getIceServers === 'function' ? getIceServers(deviceId) : [];
+        conn.sendText({ type: 'connected', deviceId, mode, iceServers });
+        host.sendText({ type: 'session_start', mode, quality, clientName, iceServers });
 
         conn.onText = (txt) => {
           if (host && !host.closed) {

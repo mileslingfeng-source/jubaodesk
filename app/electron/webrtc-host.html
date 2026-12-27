@@ -1,0 +1,198 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>JubaoDesk Media Host</title>
+</head>
+<body>
+<script>
+(() => {
+  let pc = null;
+  let stream = null;
+  let videoSender = null;
+  let dataChannel = null;
+  let pendingIce = [];
+  let remoteDescSet = false;
+
+  const QUALITY_PRESETS = {
+    speed: { maxBitrate: 950_000, maxFramerate: 24, scaleDown: 1.5 },
+    auto:  { maxBitrate: 2_200_000, maxFramerate: 30, scaleDown: 1.0 },
+    best:  { maxBitrate: 4_500_000, maxFramerate: 60, scaleDown: 1.0 },
+  };
+
+  function cleanup() {
+    remoteDescSet = false;
+    pendingIce = [];
+    if (dataChannel) {
+      try { dataChannel.close(); } catch {}
+      dataChannel = null;
+    }
+    if (pc) {
+      try { pc.close(); } catch {}
+      pc = null;
+    }
+    videoSender = null;
+    if (stream) {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+      stream = null;
+    }
+  }
+
+  async function applyQuality(quality) {
+    if (!videoSender) return;
+    const preset = QUALITY_PRESETS[quality] || QUALITY_PRESETS.auto;
+    try {
+      const params = videoSender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = preset.maxBitrate;
+      params.encodings[0].maxFramerate = preset.maxFramerate;
+      params.encodings[0].scaleResolutionDownBy = preset.scaleDown;
+      params.degradationPreference = 'maintain-framerate';
+      await videoSender.setParameters(params);
+    } catch {}
+  }
+
+  function preferH264(transceiver) {
+    try {
+      if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+      if (typeof RTCRtpSender.getCapabilities !== 'function') return;
+      const caps = RTCRtpSender.getCapabilities('video');
+      if (!caps || !Array.isArray(caps.codecs)) return;
+      const h264 = [];
+      const vp8 = [];
+      const rest = [];
+      for (const c of caps.codecs) {
+        const mime = String(c.mimeType || '').toLowerCase();
+        if (mime === 'video/h264') h264.push(c);
+        else if (mime === 'video/vp8') vp8.push(c);
+        else rest.push(c);
+      }
+      if (h264.length > 0) {
+        transceiver.setCodecPreferences([...h264, ...vp8, ...rest]);
+      }
+    } catch {}
+  }
+
+  async function startSession(cfg) {
+    cleanup();
+    const { sourceId, quality = 'auto', iceServers = [], maxWidth = 1920, maxHeight = 1080 } = cfg || {};
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: sourceId,
+            maxWidth: Math.min(1920, Math.max(1280, Number(maxWidth) || 1920)),
+            maxHeight: Math.min(1200, Math.max(720, Number(maxHeight) || 1080)),
+            maxFrameRate: 60,
+          },
+        },
+      });
+    } catch (err) {
+      window.jbRtc.sendState('failed', 'getUserMedia:' + String(err));
+      return;
+    }
+
+    const vTrack = stream.getVideoTracks()[0];
+    if (!vTrack) {
+      cleanup();
+      window.jbRtc.sendState('failed', 'no_video_track');
+      return;
+    }
+    try { vTrack.contentHint = 'motion'; } catch {}
+
+    pc = new RTCPeerConnection({
+      iceServers: Array.isArray(iceServers) && iceServers.length > 0
+        ? iceServers
+        : [{ urls: 'stun:stun.cloudflare.com:3478' }],
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    });
+
+    videoSender = pc.addTrack(vTrack, stream);
+    const tx = pc.getTransceivers().find((t) => t.sender === videoSender);
+    preferH264(tx);
+    await applyQuality(quality);
+
+    dataChannel = pc.createDataChannel('input', { ordered: true });
+    dataChannel.onmessage = (evt) => {
+      if (typeof evt.data !== 'string') return;
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg && typeof msg === 'object') {
+          window.jbRtc.sendInput(msg);
+        }
+      } catch {}
+    };
+
+    pc.onicecandidate = (evt) => {
+      if (evt.candidate) {
+        window.jbRtc.sendSignal({
+          type: 'webrtc_ice',
+          candidate: evt.candidate.toJSON ? evt.candidate.toJSON() : evt.candidate,
+        });
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (!pc) return;
+      const st = pc.iceConnectionState;
+      if (st === 'connected' || st === 'completed') {
+        window.jbRtc.sendState('connected');
+      } else if (st === 'failed' || st === 'closed') {
+        window.jbRtc.sendState('failed', 'ice_' + st);
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+      await pc.setLocalDescription(offer);
+      window.jbRtc.sendSignal({
+        type: 'webrtc_offer',
+        sdp: pc.localDescription ? pc.localDescription.sdp : offer.sdp,
+      });
+    } catch (err) {
+      cleanup();
+      window.jbRtc.sendState('failed', 'offer:' + String(err));
+    }
+  }
+
+  async function handleSignal(msg) {
+    if (!pc || !msg) return;
+    try {
+      if (msg.type === 'webrtc_answer' && msg.sdp) {
+        await pc.setRemoteDescription({ type: 'answer', sdp: String(msg.sdp) });
+        remoteDescSet = true;
+        const queued = pendingIce.splice(0, pendingIce.length);
+        for (const c of queued) {
+          try { await pc.addIceCandidate(c); } catch {}
+        }
+      } else if (msg.type === 'webrtc_ice' && msg.candidate) {
+        if (remoteDescSet) {
+          await pc.addIceCandidate(msg.candidate);
+        } else {
+          pendingIce.push(msg.candidate);
+        }
+      }
+    } catch {}
+  }
+
+  window.jbRtc.onCommand((payload) => {
+    if (!payload || !payload.cmd) return;
+    if (payload.cmd === 'start') {
+      startSession(payload);
+    } else if (payload.cmd === 'signal') {
+      handleSignal(payload.msg);
+    } else if (payload.cmd === 'quality') {
+      applyQuality(payload.quality);
+    } else if (payload.cmd === 'stop') {
+      cleanup();
+    }
+  });
+})();
+</script>
+</body>
+</html>

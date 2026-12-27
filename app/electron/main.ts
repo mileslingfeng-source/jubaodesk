@@ -24,6 +24,9 @@ import { MobileRemoteHost } from './mobile-host';
 
 let mainWindow: BrowserWindow | null = null;
 let hudWindow: BrowserWindow | null = null;
+let webrtcWindow: BrowserWindow | null = null;
+let webrtcReady = false;
+let pendingWebRtcCmds: Array<Record<string, unknown>> = [];
 let tray: Tray | null = null;
 let isQuitting = false;
 let mobileHost: MobileRemoteHost | null = null;
@@ -49,6 +52,78 @@ function positionHudWindow(collapsed: boolean): void {
   const x = wa.x + wa.width - w;
   const y = wa.y + wa.height - HUD_HEIGHT - HUD_BOTTOM_MARGIN;
   hudWindow.setBounds({ x, y, width: w, height: HUD_HEIGHT }, false);
+}
+
+function sendToWebRtcHost(payload: Record<string, unknown>): void {
+  if (!webrtcWindow || webrtcWindow.isDestroyed()) return;
+  if (!webrtcReady) {
+    pendingWebRtcCmds.push(payload);
+    return;
+  }
+  try {
+    webrtcWindow.webContents.send('webrtc:cmd', payload);
+  } catch {
+    // ignore
+  }
+}
+
+function stopWebRtcHostWindow(): void {
+  pendingWebRtcCmds = [];
+  if (webrtcWindow && !webrtcWindow.isDestroyed()) {
+    try {
+      webrtcWindow.webContents.send('webrtc:cmd', { cmd: 'stop' });
+    } catch {
+      // ignore
+    }
+    try {
+      webrtcWindow.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  webrtcWindow = null;
+  webrtcReady = false;
+}
+
+function startWebRtcHostWindow(cfg: {
+  sourceId: string;
+  quality: 'auto' | 'best' | 'speed';
+  iceServers: unknown[];
+  maxWidth: number;
+  maxHeight: number;
+}): void {
+  stopWebRtcHostWindow();
+  webrtcReady = false;
+  pendingWebRtcCmds = [{ cmd: 'start', ...cfg }];
+  webrtcWindow = new BrowserWindow({
+    width: 320,
+    height: 180,
+    show: false,
+    skipTaskbar: true,
+    focusable: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'webrtc-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+      devTools: false,
+    },
+  });
+  webrtcWindow.webContents.once('did-finish-load', () => {
+    webrtcReady = true;
+    const queued = pendingWebRtcCmds.splice(0, pendingWebRtcCmds.length);
+    for (const cmd of queued) {
+      sendToWebRtcHost(cmd);
+    }
+  });
+  webrtcWindow.on('closed', () => {
+    webrtcWindow = null;
+    webrtcReady = false;
+    pendingWebRtcCmds = [];
+  });
+  webrtcWindow.loadFile(path.join(__dirname, 'webrtc-host.html')).catch(() => {
+    mobileHost?.notifyWebRtcState('failed');
+  });
 }
 
 function closeSessionHud(): void {
@@ -434,7 +509,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
-        version: app.getVersion() || '1.8.4',
+        version: app.getVersion() || '1.8.5',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -532,7 +607,7 @@ function pollIncomingRemoteSession(): void {
 
 app.whenReady().then(async () => {
   const initPrefs = getPreferences();
-  desktopTelemetry.init(app.getVersion() || '1.8.4', initPrefs.telemetryOptIn);
+  desktopTelemetry.init(app.getVersion() || '1.8.5', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -546,12 +621,28 @@ app.whenReady().then(async () => {
   // Floating HUD ONLY appears on the controlled side when an incoming session is active
   incomingPollTimer = setInterval(pollIncomingRemoteSession, 1200);
 
-  // Mobile-to-PC live screen & input remote host over WSS
+  ipcMain.on('webrtc:signal', (_event, payload: Record<string, unknown>) => {
+    if (payload && typeof payload === 'object') {
+      mobileHost?.sendWebRtcSignal(payload);
+    }
+  });
+  ipcMain.on('webrtc:state', (_event, payload: { state?: string }) => {
+    if (payload?.state) {
+      mobileHost?.notifyWebRtcState(payload.state);
+    }
+  });
+  ipcMain.on('webrtc:input', (_event, msg: Record<string, unknown>) => {
+    if (msg && typeof msg === 'object') {
+      mobileHost?.handleRemoteInput(msg);
+    }
+  });
+
+  // Mobile-to-PC live screen & input remote host (WebRTC H.264 primary + Frame-ACK JPEG fallback)
   mobileHost = new MobileRemoteHost({
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.8.4',
+    getAppVersion: () => app.getVersion() || '1.8.5',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -563,8 +654,21 @@ app.whenReady().then(async () => {
     },
     onSessionEnd: () => {
       mobileSessionActive = false;
+      stopWebRtcHostWindow();
       closeSessionHud();
       rotateRandomPasswordIfNeeded().catch(() => {});
+    },
+    onWebRtcStart: (cfg) => {
+      startWebRtcHostWindow(cfg);
+    },
+    onWebRtcSignal: (msg) => {
+      sendToWebRtcHost({ cmd: 'signal', msg });
+    },
+    onWebRtcQuality: (quality) => {
+      sendToWebRtcHost({ cmd: 'quality', quality });
+    },
+    onWebRtcStop: () => {
+      stopWebRtcHostWindow();
     },
   });
   mobileHost.start();
@@ -598,6 +702,7 @@ app.on('before-quit', () => {
     clearInterval(incomingPollTimer);
     incomingPollTimer = null;
   }
+  stopWebRtcHostWindow();
   closeSessionHud();
   desktopTelemetry.flush(true).catch(() => {});
 });
@@ -652,7 +757,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.8.4',
+    version: app.getVersion() || '1.8.5',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -669,7 +774,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.8.4';
+  const currentVersion = app.getVersion() || '1.8.5';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;

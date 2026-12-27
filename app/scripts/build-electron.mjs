@@ -23,7 +23,7 @@ const apiBase = env.JUBAODESK_API_BASE || `https://${serverDomain}`;
 const buildSha = env.BUILD_SHA || `desktop-${Date.now().toString(36)}`;
 
 await esbuild.build({
-  entryPoints: ['electron/main.ts', 'electron/preload.ts'],
+  entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/webrtc-preload.ts'],
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -44,4 +44,9 @@ await esbuild.build({
   },
 });
 
-console.log('Built Electron main & preload bundles.');
+fs.copyFileSync(
+  path.resolve('electron/webrtc-host.html'),
+  path.resolve('dist-electron/webrtc-host.html')
+);
+
+console.log('Built Electron main, preload & WebRTC media host bundles.');

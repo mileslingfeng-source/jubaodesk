@@ -16,6 +16,16 @@ export interface MobileHostCallbacks {
   getAppVersion: () => string;
   onSessionStart: (info: { clientName: string; mode: 'desktop' | 'file' | 'view' }) => void;
   onSessionEnd: () => void;
+  onWebRtcStart?: (info: {
+    sourceId: string;
+    quality: 'auto' | 'best' | 'speed';
+    iceServers: unknown[];
+    maxWidth: number;
+    maxHeight: number;
+  }) => void;
+  onWebRtcSignal?: (msg: Record<string, unknown>) => void;
+  onWebRtcQuality?: (quality: 'auto' | 'best' | 'speed') => void;
+  onWebRtcStop?: () => void;
 }
 
 function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
@@ -228,6 +238,9 @@ export class MobileRemoteHost {
   private lastAckAt = 0;
   private lastFrameSig = '';
   private lastUniqueFrameAt = 0;
+  private webrtcActive = false;
+  private webrtcFallbackTimer: NodeJS.Timeout | null = null;
+  private jpegStarted = false;
 
   constructor(cb: MobileHostCallbacks) {
     this.cb = cb;
@@ -263,6 +276,33 @@ export class MobileRemoteHost {
       this.sendJson({ type: 'session_end', reason: '电脑端已主动断开连接' });
       this.stopStreaming(true);
     }
+  }
+
+  sendWebRtcSignal(payload: Record<string, unknown>): void {
+    if (!this.streaming) return;
+    this.sendJson(payload);
+  }
+
+  notifyWebRtcState(state: string): void {
+    if (!this.streaming) return;
+    if (state === 'connected') {
+      this.webrtcActive = true;
+      if (this.webrtcFallbackTimer) {
+        clearTimeout(this.webrtcFallbackTimer);
+        this.webrtcFallbackTimer = null;
+      }
+      // Stop any fallback JPEG capturer once WebRTC H.264 stream is live
+      this.stopJpegCapture();
+      this.sendJson({ type: 'webrtc_ready' });
+    } else if (state === 'failed') {
+      this.webrtcActive = false;
+      this.cb.onWebRtcStop?.();
+      this.activateJpegFallback();
+    }
+  }
+
+  handleRemoteInput(msg: Record<string, unknown>): void {
+    this.handleMessage(msg);
   }
 
   private connectSoon(delayMs: number): void {
@@ -524,13 +564,30 @@ export class MobileRemoteHost {
       const mode = msg.mode === 'file' || msg.mode === 'view' ? msg.mode : 'desktop';
       const quality = msg.quality === 'best' || msg.quality === 'speed' ? msg.quality : 'auto';
       const clientName = String(msg.clientName || '移动端设备');
+      const iceServers = Array.isArray(msg.iceServers) ? msg.iceServers : [];
       this.streamMode = mode;
       this.streamQuality = quality;
-      this.startStreaming(clientName, mode);
+      this.startStreaming(clientName, mode, iceServers);
       return;
     }
     if (type === 'session_end') {
       this.stopStreaming(true);
+      return;
+    }
+    if (type === 'webrtc_answer' || type === 'webrtc_ice') {
+      this.cb.onWebRtcSignal?.(msg);
+      return;
+    }
+    if (type === 'quality_change') {
+      const q = msg.quality === 'best' || msg.quality === 'speed' ? msg.quality : 'auto';
+      this.streamQuality = q;
+      this.cb.onWebRtcQuality?.(q);
+      return;
+    }
+    if (type === 'webrtc_fallback') {
+      this.webrtcActive = false;
+      this.cb.onWebRtcStop?.();
+      this.activateJpegFallback();
       return;
     }
     if (type === 'ping') {
@@ -726,7 +783,11 @@ export class MobileRemoteHost {
     this.capBuf = Buffer.alloc(0);
   }
 
-  private startStreaming(clientName: string, mode: 'desktop' | 'file' | 'view'): void {
+  private startStreaming(
+    clientName: string,
+    mode: 'desktop' | 'file' | 'view',
+    iceServers: unknown[] = []
+  ): void {
     this.streaming = true;
     this.wgcGeneration += 1;
     this.wgcBusy = false;
@@ -740,6 +801,12 @@ export class MobileRemoteHost {
     this.lastFrameSig = '';
     this.lastUniqueFrameAt = 0;
     this.lastFrameSentAt = Date.now();
+    this.webrtcActive = false;
+    this.jpegStarted = false;
+    if (this.webrtcFallbackTimer) {
+      clearTimeout(this.webrtcFallbackTimer);
+      this.webrtcFallbackTimer = null;
+    }
     if (mode !== 'view' && process.platform === 'win32') {
       this.ensureInputHelper();
     }
@@ -756,9 +823,63 @@ export class MobileRemoteHost {
       mode,
     });
 
-    logHost(`startStreaming WGC primary real=${realW}x${realH} quality=${this.streamQuality}`);
+    if (this.cb.onWebRtcStart) {
+      logHost(`startStreaming WebRTC H.264 primary real=${realW}x${realH} quality=${this.streamQuality}`);
+      desktopCapturer
+        .getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false })
+        .then((sources) => {
+          if (!this.streaming) return;
+          const primary = sources[0];
+          if (!primary) {
+            this.activateJpegFallback();
+            return;
+          }
+          this.cb.onWebRtcStart?.({
+            sourceId: primary.id,
+            quality: this.streamQuality,
+            iceServers,
+            maxWidth: realW,
+            maxHeight: realH,
+          });
+          // Fallback to Frame-ACK JPEG if WebRTC ICE cannot establish within 6s
+          this.webrtcFallbackTimer = setTimeout(() => {
+            this.webrtcFallbackTimer = null;
+            if (this.streaming && !this.webrtcActive) {
+              this.cb.onWebRtcStop?.();
+              this.activateJpegFallback();
+            }
+          }, 6000);
+        })
+        .catch(() => {
+          if (this.streaming) this.activateJpegFallback();
+        });
+      return;
+    }
+
+    this.activateJpegFallback();
+  }
+
+  private activateJpegFallback(): void {
+    if (!this.streaming || this.webrtcActive || this.jpegStarted) return;
+    this.jpegStarted = true;
+    this.lastFrameSentAt = Date.now();
     this.scheduleWgcFrame(10);
     this.startFrameWatchdog();
+  }
+
+  private stopJpegCapture(): void {
+    this.jpegStarted = false;
+    this.wgcGeneration += 1;
+    this.wgcBusy = false;
+    if (this.frameWatchdogTimer) {
+      clearInterval(this.frameWatchdogTimer);
+      this.frameWatchdogTimer = null;
+    }
+    if (this.wgcTimer) {
+      clearTimeout(this.wgcTimer);
+      this.wgcTimer = null;
+    }
+    this.killCaptureHelper();
   }
 
   private startFrameWatchdog(): void {
@@ -857,17 +978,13 @@ export class MobileRemoteHost {
 
   private stopStreaming(notify: boolean): void {
     this.streaming = false;
-    this.wgcGeneration += 1;
-    this.wgcBusy = false;
-    if (this.frameWatchdogTimer) {
-      clearInterval(this.frameWatchdogTimer);
-      this.frameWatchdogTimer = null;
+    this.webrtcActive = false;
+    if (this.webrtcFallbackTimer) {
+      clearTimeout(this.webrtcFallbackTimer);
+      this.webrtcFallbackTimer = null;
     }
-    if (this.wgcTimer) {
-      clearTimeout(this.wgcTimer);
-      this.wgcTimer = null;
-    }
-    this.killCaptureHelper();
+    this.cb.onWebRtcStop?.();
+    this.stopJpegCapture();
     if (notify) {
       this.cb.onSessionEnd();
     }

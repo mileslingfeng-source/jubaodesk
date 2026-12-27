@@ -10,8 +10,8 @@
    - `backendFetch` MUST use domain HTTPS (`https://desk.agentsai.top`) first and only fall back to direct-IP TLS SNI on DNS/network failure — bare-IP TLS gets `ECONNRESET` on proxy/TUN/ISP paths. `devices:list` MUST NEVER silently fall through to empty guest `localDevices` when `authToken` is present and the cloud call fails.
    - **Never block China mainland (`CN`) IPs** on Cloudflare or Nginx (`block_cn_ip` must remain `false`).
    - Whenever Nginx or WAF rules are modified, immediately verify real desktop client auth (`POST /api/v1/auth/login` with desktop UA) before declaring completion.
-3. **Version Discipline & Packaging Sync**:
-   - Every functional or UI release MUST bump the semantic version across all packages (`app`, `web`, `backend`, `mobile`, `installer`) using `scripts/bump_version.ps1 -Version <x.y.z>`.
+3. **Version Discipline & Packaging Sync (Never Reuse Released Versions)**:
+   - Every functional, UI, **or hotfix** build that produces new installers (`.exe` / `.apk` / `.ipa`) or pushes to trigger CI MUST first bump the semantic version (at least patch `+1`, e.g., `1.8.4 -> 1.8.5`) across all packages (`app`, `web`, `backend`, `mobile`, `installer`) using `scripts/bump_version.ps1 -Version <x.y.z>`. **NEVER overwrite or reuse an already-built/released version number** so users and testers always clearly see a new version.
    - Before compiling `installer/JubaoDesk.iss` with Inno Setup (`ISCC.exe`), ALWAYS copy the freshly built `app/dist/`, `app/dist-electron/`, and `app/package.json` into `stage_v120/resources/app/` so the installer never ships stale bundles.
 4. **Zero-Secret Commits & Anti-Reverse Hardening**:
    - Never commit `.env.local`, server IPs, passwords, API keys (`DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `ANYMAIL_API_KEY`, `JUBAODESK_SECRET`), or SQLite `.db` files. Keep private production values ONLY in gitignored `.env.local` and server `/etc/jubaodesk/platform.env` (`chmod 600`).

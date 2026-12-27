@@ -137,6 +137,7 @@ export function MobileRemoteSession({
 
   const [hasFrame, setHasFrame] = useState(false);
   const [frameSize, setFrameSize] = useState<{ w: number; h: number } | null>(null);
+  const [useWebRtc, setUseWebRtc] = useState(false);
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [cursor, setCursor] = useState({ x: 0.5, y: 0.5 });
@@ -177,6 +178,12 @@ export function MobileRemoteSession({
 
   // Core refs
   const wsRef = useRef<WebSocket | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcRef = useRef<RTCDataChannel | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>([{ urls: 'stun:stun.cloudflare.com:3478' }]);
+  const useWebRtcRef = useRef(false);
+  const qualityRef = useRef<DisplayQuality>(initialQuality);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const latestBlobRef = useRef<Blob | null>(null);
@@ -203,6 +210,7 @@ export function MobileRemoteSession({
 
   useEffect(() => {
     setQuality(initialQuality);
+    qualityRef.current = initialQuality;
   }, [initialQuality]);
 
   // Hide StatusBar on mount, restore StatusBar & ScreenOrientation on unmount
@@ -233,11 +241,11 @@ export function MobileRemoteSession({
       return { scale: 1, tx: 0, ty: 0 };
     }
     const stage = stageRef.current;
-    const canvas = canvasRef.current;
+    const mediaEl = useWebRtcRef.current ? videoRef.current : canvasRef.current;
     const stageW = stage?.clientWidth || window.innerWidth;
     const stageH = stage?.clientHeight || window.innerHeight;
-    const baseW = canvas?.offsetWidth || stageW;
-    const baseH = canvas?.offsetHeight || stageH;
+    const baseW = mediaEl?.offsetWidth || stageW;
+    const baseH = mediaEl?.offsetHeight || stageH;
 
     const maxTx = Math.max(0, (baseW * clampedScale - stageW) / 2);
     const maxTy = Math.max(0, (baseH * clampedScale - stageH) / 2);
@@ -333,21 +341,51 @@ export function MobileRemoteSession({
   }, [resetFabIdleTimer]);
 
   const sendCmd = useCallback((payload: Record<string, unknown>) => {
+    const raw = JSON.stringify(payload);
+    const dc = dcRef.current;
+    if (dc && dc.readyState === 'open') {
+      try {
+        dc.send(raw);
+        return;
+      } catch {
+        // fallback to WebSocket
+      }
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+      ws.send(raw);
     }
   }, []);
 
-  // Session timer & FPS counter
+  // Session timer & real-time FPS/RTT stats (WebRTC getStats + JPEG counter)
   useEffect(() => {
     const t = window.setInterval(() => {
       const sec = Math.floor((Date.now() - startedAt.current) / 1000);
       const m = String(Math.floor(sec / 60)).padStart(2, '0');
       const s = String(sec % 60).padStart(2, '0');
       setElapsed(`${m}:${s}`);
-      setFps(frameCountRef.current);
-      frameCountRef.current = 0;
+      const pc = pcRef.current;
+      if (useWebRtcRef.current && pc && pc.connectionState !== 'closed') {
+        pc.getStats()
+          .then((stats) => {
+            stats.forEach((report) => {
+              if (report.type === 'inbound-rtp' && report.kind === 'video') {
+                const rf = Number((report as Record<string, unknown>).framesPerSecond);
+                if (Number.isFinite(rf) && rf >= 0) setFps(Math.round(rf));
+              } else if (
+                report.type === 'candidate-pair' &&
+                (report as Record<string, unknown>).state === 'succeeded'
+              ) {
+                const rtt = Number((report as Record<string, unknown>).currentRoundTripTime);
+                if (Number.isFinite(rtt) && rtt > 0) setLatencyMs(Math.max(1, Math.round(rtt * 1000)));
+              }
+            });
+          })
+          .catch(() => {});
+      } else {
+        setFps(frameCountRef.current);
+        frameCountRef.current = 0;
+      }
     }, 1000);
     return () => window.clearInterval(t);
   }, []);
@@ -364,7 +402,7 @@ export function MobileRemoteSession({
       `&deviceId=${encodeURIComponent(remoteId)}` +
       `&ticket=${encodeURIComponent(activeTicket)}` +
       `&mode=${encodeURIComponent(mode)}` +
-      `&quality=${encodeURIComponent(quality)}` +
+      `&quality=${encodeURIComponent(qualityRef.current)}` +
       `&clientName=${encodeURIComponent(clientName)}`;
 
     const ws = new WebSocket(wsUrl);
@@ -473,15 +511,141 @@ export function MobileRemoteSession({
       }
     };
 
+    let pendingIce: RTCIceCandidateInit[] = [];
+    let remoteOfferApplied = false;
+
+    const closeWebRtc = () => {
+      remoteOfferApplied = false;
+      pendingIce = [];
+      if (dcRef.current) {
+        try {
+          dcRef.current.close();
+        } catch {
+          // ignore
+        }
+        dcRef.current = null;
+      }
+      if (pcRef.current) {
+        try {
+          pcRef.current.close();
+        } catch {
+          // ignore
+        }
+        pcRef.current = null;
+      }
+      if (videoRef.current) {
+        try {
+          videoRef.current.srcObject = null;
+        } catch {
+          // ignore
+        }
+      }
+      useWebRtcRef.current = false;
+      setUseWebRtc(false);
+    };
+
+    const handleWebRtcOffer = async (sdp: string) => {
+      if (closed || typeof RTCPeerConnection === 'undefined') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'webrtc_fallback' }));
+        }
+        return;
+      }
+      closeWebRtc();
+      try {
+        const pc = new RTCPeerConnection({
+          iceServers: iceServersRef.current,
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+        });
+        pcRef.current = pc;
+
+        pc.ondatachannel = (ev) => {
+          dcRef.current = ev.channel;
+        };
+
+        pc.ontrack = (ev) => {
+          const stream = ev.streams?.[0] || new MediaStream([ev.track]);
+          const v = videoRef.current;
+          if (!v || closed) return;
+          v.srcObject = stream;
+          const markLive = () => {
+            if (closed) return;
+            gotFirstFrame = true;
+            clearFirstFrameTimer();
+            useWebRtcRef.current = true;
+            setUseWebRtc(true);
+            setHasFrame(true);
+            setConnState('streaming');
+            if (v.videoWidth > 0 && v.videoHeight > 0) {
+              setFrameSize({ w: v.videoWidth, h: v.videoHeight });
+            }
+          };
+          v.onloadedmetadata = markLive;
+          v.onplaying = markLive;
+          v.play().then(markLive).catch(() => {});
+        };
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'webrtc_ice',
+                candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate,
+              })
+            );
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          if (closed || pcRef.current !== pc) return;
+          if (pc.iceConnectionState === 'failed') {
+            closeWebRtc();
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'webrtc_fallback' }));
+            }
+          }
+        };
+
+        await pc.setRemoteDescription({ type: 'offer', sdp });
+        remoteOfferApplied = true;
+        const queued = pendingIce.splice(0, pendingIce.length);
+        for (const c of queued) {
+          try {
+            await pc.addIceCandidate(c);
+          } catch {
+            // ignore
+          }
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (!closed && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'webrtc_answer',
+              sdp: pc.localDescription ? pc.localDescription.sdp : answer.sdp,
+            })
+          );
+        }
+      } catch {
+        closeWebRtc();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'webrtc_fallback' }));
+        }
+      }
+    };
+
     ws.onmessage = (evt) => {
       if (evt.data instanceof Blob || evt.data instanceof ArrayBuffer) {
         gotFirstFrame = true;
         clearFirstFrameTimer();
+        if (useWebRtcRef.current) {
+          useWebRtcRef.current = false;
+          setUseWebRtc(false);
+        }
         // Explicitly tag MIME as image/jpeg and use latest-frame-wins offscreen decode
-        // so iOS WKWebView never cancels in-flight decodes or freezes on frame #1
         const raw = evt.data;
         if (latestBlobRef.current && ws.readyState === WebSocket.OPEN) {
-          // A queued frame was superseded by a newer one; ack it so host credit never drifts
           try {
             ws.send('{"type":"frame_ack"}');
           } catch {
@@ -499,9 +663,23 @@ export function MobileRemoteSession({
         try {
           const msg = JSON.parse(evt.data) as Record<string, unknown>;
           if (msg.type === 'pong' && typeof msg.ts === 'number') {
-            setLatencyMs(Math.max(1, Date.now() - msg.ts));
+            if (!useWebRtcRef.current) {
+              setLatencyMs(Math.max(1, Date.now() - msg.ts));
+            }
           } else if (msg.type === 'connected') {
-            setStatusMsg('握手成功，正在加载实时桌面...');
+            if (Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
+              iceServersRef.current = msg.iceServers as RTCIceServer[];
+            }
+            setStatusMsg('握手成功，正在建立硬件加速高清视频通道...');
+          } else if (msg.type === 'webrtc_offer' && typeof msg.sdp === 'string') {
+            handleWebRtcOffer(msg.sdp);
+          } else if (msg.type === 'webrtc_ice' && msg.candidate) {
+            const cand = msg.candidate as RTCIceCandidateInit;
+            if (remoteOfferApplied && pcRef.current) {
+              pcRef.current.addIceCandidate(cand).catch(() => {});
+            } else {
+              pendingIce.push(cand);
+            }
           } else if (msg.type === 'error') {
             clearFirstFrameTimer();
             setConnState('error');
@@ -533,6 +711,7 @@ export function MobileRemoteSession({
       mountedRef.current = false;
       latestBlobRef.current = null;
       decodingRef.current = false;
+      closeWebRtc();
       window.clearInterval(pingTimer);
       clearFirstFrameTimer();
       try {
@@ -542,7 +721,7 @@ export function MobileRemoteSession({
       }
       wsRef.current = null;
     };
-  }, [remoteId, activeTicket, mode, quality, retrySeq]);
+  }, [remoteId, activeTicket, mode, retrySeq]);
 
   // Reconnect with fresh sessionTicket if onReconnect callback is provided
   const handleReconnect = useCallback(async () => {
@@ -600,7 +779,7 @@ export function MobileRemoteSession({
   };
 
   const mapPointToNormalized = (clientX: number, clientY: number): { x: number; y: number } => {
-    const el = canvasRef.current || stageRef.current;
+    const el = (useWebRtcRef.current ? videoRef.current : canvasRef.current) || stageRef.current;
     if (!el) return cursorRef.current;
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
@@ -614,10 +793,10 @@ export function MobileRemoteSession({
       const cur = transformRef.current;
       if (cur.scale <= 1.05) return;
       const stage = stageRef.current;
-      const canvas = canvasRef.current;
-      if (!stage || !canvas) return;
+      const mediaEl = useWebRtcRef.current ? videoRef.current : canvasRef.current;
+      if (!stage || !mediaEl) return;
       const stageRect = stage.getBoundingClientRect();
-      const imgRect = canvas.getBoundingClientRect();
+      const imgRect = mediaEl.getBoundingClientRect();
       const screenX = imgRect.left + pt.x * imgRect.width;
       const screenY = imgRect.top + pt.y * imgRect.height;
 
@@ -924,27 +1103,23 @@ export function MobileRemoteSession({
   const handleSelectQuality = async (q: DisplayQuality) => {
     if (q === quality || switchingQualityRef.current) return;
     safeHaptic(ImpactStyle.Light);
-    if (onReconnect && (connState === 'streaming' || connState === 'connecting')) {
-      switchingQualityRef.current = true;
-      try {
-        const freshTicket = await onReconnect();
-        if (!freshTicket) {
-          onToast('切换画质失败，请重试');
-          return;
-        }
-        setActiveTicket(freshTicket);
-        setQuality(q);
-        onChangeQuality?.(q);
-      } catch {
-        onToast('切换画质失败，请重试');
-        return;
-      } finally {
-        switchingQualityRef.current = false;
-      }
-    } else {
+    qualityRef.current = q;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      // Dynamic live bitrate/quality switch without dropping WebRTC or WebSocket stream
       setQuality(q);
       onChangeQuality?.(q);
+      try {
+        ws.send(JSON.stringify({ type: 'quality_change', quality: q }));
+      } catch {
+        // ignore
+      }
+      const label = q === 'auto' ? '自动' : q === 'best' ? '高清' : '流畅';
+      onToast(`画质已实时切换为「${label}」`);
+      return;
     }
+    setQuality(q);
+    onChangeQuality?.(q);
     const label = q === 'auto' ? '自动' : q === 'best' ? '高清' : '流畅';
     onToast(`画质已切换为「${label}」`);
   };
@@ -1065,46 +1240,58 @@ export function MobileRemoteSession({
         onTouchCancel={handleTouchCancel}
         className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black touch-none"
       >
-        <div
-          style={{
-            transform: `translate3d(${viewport.tx}px, ${viewport.ty}px, 0) scale(${viewport.scale})`,
-            transformOrigin: 'center center',
-            visibility: hasFrame ? 'visible' : 'hidden',
-          }}
-          className="relative flex max-h-full max-w-full items-center justify-center will-change-transform"
-        >
-          <canvas
-            ref={canvasRef}
-            style={
-              frameSize
-                ? (() => {
-                    const vw = stageRef.current?.clientWidth || window.innerWidth;
-                    const vh = stageRef.current?.clientHeight || window.innerHeight;
-                    const ratio = Math.min(vw / frameSize.w, vh / frameSize.h);
-                    return {
-                      width: `${Math.round(frameSize.w * ratio)}px`,
-                      height: `${Math.round(frameSize.h * ratio)}px`,
-                    };
-                  })()
-                : undefined
-            }
-            aria-label="远程桌面实时画面"
-            className="pointer-events-none block"
-          />
-          {hasFrame && mode !== 'view' && (
+        {(() => {
+          const fittedStyle: React.CSSProperties | undefined = frameSize
+            ? (() => {
+                const vw = stageRef.current?.clientWidth || window.innerWidth;
+                const vh = stageRef.current?.clientHeight || window.innerHeight;
+                const ratio = Math.min(vw / frameSize.w, vh / frameSize.h);
+                return {
+                  width: `${Math.round(frameSize.w * ratio)}px`,
+                  height: `${Math.round(frameSize.h * ratio)}px`,
+                };
+              })()
+            : undefined;
+          return (
             <div
               style={{
-                left: `${cursor.x * 100}%`,
-                top: `${cursor.y * 100}%`,
-                transform: `translate(-50%, -50%) scale(${1 / viewport.scale})`,
+                transform: `translate3d(${viewport.tx}px, ${viewport.ty}px, 0) scale(${viewport.scale})`,
+                transformOrigin: 'center center',
+                visibility: hasFrame ? 'visible' : 'hidden',
               }}
-              className="pointer-events-none absolute"
+              className="relative flex max-h-full max-w-full items-center justify-center will-change-transform"
             >
-              <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.85)]" />
-              <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                style={fittedStyle}
+                aria-label="远程桌面实时画面"
+                className={`pointer-events-none ${useWebRtc ? 'block' : 'hidden'}`}
+              />
+              <canvas
+                ref={canvasRef}
+                style={fittedStyle}
+                aria-label="远程桌面实时画面"
+                className={`pointer-events-none ${useWebRtc ? 'hidden' : 'block'}`}
+              />
+              {hasFrame && mode !== 'view' && (
+                <div
+                  style={{
+                    left: `${cursor.x * 100}%`,
+                    top: `${cursor.y * 100}%`,
+                    transform: `translate(-50%, -50%) scale(${1 / viewport.scale})`,
+                  }}
+                  className="pointer-events-none absolute"
+                >
+                  <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.85)]" />
+                  <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
       </div>
 
       {/* Minimal Top-Left Status Pill (<=24px, pointer-events-none, auto-fades after 4s streaming) */}
