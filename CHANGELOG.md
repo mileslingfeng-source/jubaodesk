@@ -4,6 +4,15 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.9.1] — 2026-12-28 (Zero-PowerShell Native Win32 Engine & Anti-AV False-Positive Fix)
+
+### Fixed & Hardened
+- **Eliminated All `powershell.exe -EncodedCommand` & `Add-Type` Spawns (`app/electron/win32-native.ts`, `main.ts`, `engine.ts`, `mobile-host.ts`)**:
+  - Replaced the 1.2s PowerShell CM-hiding poller, remote window title sanitizer, UAC elevation fallback, and Win32 mouse/keyboard input helper with pure in-process Win32 API calls via `koffi` (`CreateToolhelp32Snapshot`, `NtQueryInformationProcess(ProcessCommandLineInformation)`, `EnumWindows`, `ShowWindow`, `SetWindowTextW`, `ShellExecuteExW`, `SetCursorPos`, `mouse_event`, `keybd_event`).
+  - Completely eliminates `powershell.exe` / `conhost.exe` child process churn, Windows PowerShell Event ID 400 log spam, and 360 / antivirus "PowerShell malicious command" false positives.
+
+---
+
 ## [v1.9.0] — 2026-12-27 (PC Control Mobile: Android Full Control & iOS ReplayKit Host)
 
 ### Added

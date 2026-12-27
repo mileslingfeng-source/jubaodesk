@@ -29,7 +29,7 @@ await esbuild.build({
   format: 'cjs',
   outdir: 'dist-electron',
   outExtension: { '.js': '.cjs' },
-  external: ['electron'],
+  external: ['electron', 'koffi'],
   sourcemap: false,
   minify: true,
   drop: ['console', 'debugger'],

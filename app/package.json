@@ -1,6 +1,6 @@
 {
   "name": "jubaodesk-desktop",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "JubaoDesk Pro Remote Control Desktop Client",
   "main": "dist-electron/main.cjs",
   "type": "module",
@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "framer-motion": "^12.0.0",
+    "koffi": "^3.5.1",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

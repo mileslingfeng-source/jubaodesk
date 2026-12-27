@@ -7,6 +7,7 @@ import https from 'node:https';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { app, safeStorage } from 'electron';
+import { runElevatedExecutable, sanitizeProcessWindowTitle } from './win32-native';
 
 const execFileAsync = promisify(execFile);
 
@@ -457,18 +458,11 @@ export async function applyEnginePassword(password: string): Promise<{ ok: boole
     if (/Done!/i.test(combined)) {
       return { ok: true };
     }
-    // If not elevated, attempt elevated PowerShell RunAs fallback via Base64 EncodedCommand
+    // If not elevated, invoke native Win32 ShellExecuteExW("runas") without spawning PowerShell
     if (/administrative privileges required/i.test(combined)) {
-      const safePwd = password.replace(/'/g, "''").replace(/"/g, '\\"');
-      const safeExe = exe.replace(/'/g, "''");
-      const psScript = `Start-Process -FilePath '${safeExe}' -ArgumentList @('--password', '"${safePwd}"') -Verb RunAs -Wait -WindowStyle Hidden`;
-      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-      await execFileAsync(
-        'powershell.exe',
-        ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-        { timeout: 20000, windowsHide: true }
-      );
-      return { ok: true };
+      const safePwd = password.replace(/"/g, '\\"');
+      const elevated = runElevatedExecutable(exe, `--password "${safePwd}"`, 20000);
+      if (elevated) return { ok: true };
     }
     return { ok: false, error: '访问密码同步失败，请以管理员身份运行后重试' };
   } catch {
@@ -531,29 +525,23 @@ export function launchRemoteSession(
     child.on('error', () => {});
     const sessionPid = child.pid;
     if (process.platform === 'win32' && sessionPid) {
-      // Quietly sanitize window title using Base64 EncodedCommand (immune to shell/PS injection)
+      // Quietly sanitize window title via in-process Win32 SetWindowTextW (zero PowerShell)
       const cleanAlias = String(alias || cleanId).replace(/[^\p{L}\p{N}\s._-]/gu, '').trim().slice(0, 48) || cleanId;
       const safeTitle = `JubaoDesk 远程控制 - ${cleanAlias}`;
-      const psScript = [
-        `$sig = '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowTextW(IntPtr hWnd, string lpString);'`,
-        `$u = Add-Type -MemberDefinition $sig -Name 'JbWin' -Namespace 'Win32' -PassThru`,
-        `for ($i = 0; $i -lt 25; $i++) {`,
-        `  Start-Sleep -Milliseconds 400`,
-        `  $p = Get-Process -Id ${Number(sessionPid)} -ErrorAction SilentlyContinue`,
-        `  if (-not $p) { break }`,
-        `  if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -match 'RustDesk') {`,
-        `    [void]$u::SetWindowTextW($p.MainWindowHandle, '${safeTitle}')`,
-        `  }`,
-        `}`,
-      ].join('\n');
-      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-      const renamer = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      renamer.on('error', () => {});
-      renamer.unref();
+      let attempts = 0;
+      const renameTimer = setInterval(() => {
+        attempts += 1;
+        if (attempts > 25) {
+          clearInterval(renameTimer);
+          return;
+        }
+        try {
+          sanitizeProcessWindowTitle(sessionPid, safeTitle);
+        } catch {
+          clearInterval(renameTimer);
+        }
+      }, 400);
+      renameTimer.unref();
     }
     if (onSessionEnded) {
       child.once('exit', () => {
@@ -615,9 +603,9 @@ function sanitizeClientMessage(rawMsg: unknown, status: number): string {
 }
 
 function getClientUa(): string {
-  let ver = '1.9.0';
+  let ver = '1.9.1';
   try {
-    ver = app.getVersion() || '1.9.0';
+    ver = app.getVersion() || '1.9.1';
   } catch {
     // ignore
   }

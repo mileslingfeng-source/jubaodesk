@@ -2,8 +2,8 @@ import tls from 'node:tls';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { clipboard, desktopCapturer, screen } from 'electron';
+import { nativeMoveCursor, nativeMouseClick, nativeMouseWheel, nativeSendKeyCombo } from './win32-native';
 
 function logHost(_msg: string): void {
   // no-op in production to guarantee zero sync disk I/O blocking main thread
@@ -57,128 +57,13 @@ function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
   return Buffer.concat([header, masked]);
 }
 
-function psEncoded(script: string): string {
-  return Buffer.from(script, 'utf16le').toString('base64');
-}
-
-const PS_INPUT_SCRIPT = `
-$ProgressPreference = 'SilentlyContinue'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class JbInput {
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-"@
-[JbInput]::SetProcessDPIAware() | Out-Null
-$sw = [JbInput]::GetSystemMetrics(0)
-$sh = [JbInput]::GetSystemMetrics(1)
-if ($sw -le 0) { $sw = 1920 }
-if ($sh -le 0) { $sh = 1080 }
-while ($null -ne ($line = [Console]::In.ReadLine())) {
-  try {
-    $parts = $line.Split('|')
-    $cmd = $parts[0]
-    if ($cmd -eq 'MOVE') {
-      $x = [int]([double]$parts[1] * $sw)
-      $y = [int]([double]$parts[2] * $sh)
-      [JbInput]::SetCursorPos($x, $y) | Out-Null
-    } elseif ($cmd -eq 'CLICK') {
-      $x = [int]([double]$parts[1] * $sw)
-      $y = [int]([double]$parts[2] * $sh)
-      $btn = $parts[3]
-      [JbInput]::SetCursorPos($x, $y) | Out-Null
-      if ($btn -eq 'right') {
-        [JbInput]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
-        [JbInput]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
-      } elseif ($btn -eq 'double') {
-        [JbInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-        [JbInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 40
-        [JbInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-        [JbInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-      } else {
-        [JbInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-        [JbInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-      }
-    } elseif ($cmd -eq 'DOWN') {
-      $x = [int]([double]$parts[1] * $sw)
-      $y = [int]([double]$parts[2] * $sh)
-      [JbInput]::SetCursorPos($x, $y) | Out-Null
-      [JbInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    } elseif ($cmd -eq 'UP') {
-      $x = [int]([double]$parts[1] * $sw)
-      $y = [int]([double]$parts[2] * $sh)
-      [JbInput]::SetCursorPos($x, $y) | Out-Null
-      [JbInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    } elseif ($cmd -eq 'WHEEL') {
-      $delta = [int]$parts[1]
-      [JbInput]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
-    } elseif ($cmd -eq 'KEYS') {
-      $vks = $parts[1].Split(',') | ForEach-Object { [byte]$_ }
-      foreach ($vk in $vks) { [JbInput]::keybd_event($vk, 0, 0, [UIntPtr]::Zero) }
-      Start-Sleep -Milliseconds 20
-      for ($i = $vks.Length - 1; $i -ge 0; $i--) {
-        [JbInput]::keybd_event($vks[$i], 0, 2, [UIntPtr]::Zero)
-      }
-    }
-  } catch {}
-}
-`;
-
-function buildPsCaptureScript(targetW: number, jpegQuality: number, intervalMs: number): string {
-  return `
-$ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class JbDpi {
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
-}
-"@
-[JbDpi]::SetProcessDPIAware() | Out-Null
-$sw = [JbDpi]::GetSystemMetrics(0)
-$sh = [JbDpi]::GetSystemMetrics(1)
-if ($sw -le 0) { $sw = 1920 }
-if ($sh -le 0) { $sh = 1080 }
-$tw = ${targetW}
-if ($tw -gt $sw) { $tw = $sw }
-$th = [int]([Math]::Max(240, [Math]::Round($tw * $sh / $sw)))
-$bmp = New-Object System.Drawing.Bitmap($sw, $sh)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$scaled = New-Object System.Drawing.Bitmap($tw, $th)
-$g2 = [System.Drawing.Graphics]::FromImage($scaled)
-$g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-$ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
-$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]${jpegQuality})
-$stdout = [Console]::OpenStandardOutput()
-$ms = New-Object System.IO.MemoryStream
-while ($true) {
-  try {
-    $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
-    $g2.DrawImage($bmp, 0, 0, $tw, $th)
-    $ms.SetLength(0)
-    $scaled.Save($ms, $enc, $ep)
-    $bytes = $ms.ToArray()
-    $n = $bytes.Length
-    $lenBuf = [BitConverter]::GetBytes([int]$n)
-    $stdout.Write($lenBuf, 0, 4)
-    $stdout.Write($bytes, 0, $n)
-    $stdout.Flush()
-  } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
-    Start-Sleep -Milliseconds 300
-  }
-  Start-Sleep -Milliseconds ${intervalMs}
-}
-`;
+function getPrimaryPhysicalScreenSize(): { w: number; h: number } {
+  const disp = screen.getPrimaryDisplay();
+  const scale = disp.scaleFactor || 1;
+  return {
+    w: Math.max(1, Math.round(disp.size.width * scale)),
+    h: Math.max(1, Math.round(disp.size.height * scale)),
+  };
 }
 
 const HOTKEY_MAP: Record<string, number[]> = {
@@ -216,16 +101,12 @@ export class MobileRemoteHost {
   private stopped = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private livenessTimer: NodeJS.Timeout | null = null;
-  private prewarmTimer: NodeJS.Timeout | null = null;
   private lastActivityAt = 0;
   private reconnectDelayMs = 2000;
   private rxBuf: Buffer = Buffer.alloc(0);
   private streaming = false;
   private streamMode: 'desktop' | 'file' | 'view' = 'desktop';
   private streamQuality: 'auto' | 'best' | 'speed' = 'auto';
-  private inputProc: ChildProcess | null = null;
-  private captureProc: ChildProcess | null = null;
-  private capBuf: Buffer = Buffer.alloc(0);
   private captureReady = false;
   private wgcTimer: NodeJS.Timeout | null = null;
   private wgcBusy = false;
@@ -265,11 +146,6 @@ export class MobileRemoteHost {
   stop(): void {
     this.stopped = true;
     this.stopStreaming(false);
-    this.killInputHelper();
-    if (this.prewarmTimer) {
-      clearTimeout(this.prewarmTimer);
-      this.prewarmTimer = null;
-    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -412,15 +288,6 @@ export class MobileRemoteHost {
         this.connected = true;
         this.lastActivityAt = Date.now();
         this.reconnectDelayMs = 2000;
-        // Pre-warm Win32 input helper 1.5s after WSS handshake to eliminate first-click Add-Type compile lag
-        if (process.platform === 'win32' && !this.inputProc) {
-          if (this.prewarmTimer) clearTimeout(this.prewarmTimer);
-          this.prewarmTimer = setTimeout(() => {
-            this.prewarmTimer = null;
-            if (!this.stopped) this.ensureInputHelper();
-          }, 1500);
-          if (this.prewarmTimer.unref) this.prewarmTimer.unref();
-        }
         if (this.livenessTimer) clearInterval(this.livenessTimer);
         this.livenessTimer = setInterval(() => {
           if (!this.connected || !this.socket || this.socket.destroyed) return;
@@ -626,178 +493,42 @@ export class MobileRemoteHost {
     if (process.platform !== 'win32') return;
 
     if (type === 'move') {
-      const x = clamp01(Number(msg.x));
-      const y = clamp01(Number(msg.y));
-      this.sendInputCommand(`MOVE|${x.toFixed(4)}|${y.toFixed(4)}`);
+      const { w, h } = getPrimaryPhysicalScreenSize();
+      nativeMoveCursor(clamp01(Number(msg.x)) * w, clamp01(Number(msg.y)) * h);
     } else if (type === 'click') {
-      const x = clamp01(Number(msg.x));
-      const y = clamp01(Number(msg.y));
-      const btn = msg.button === 'right' || msg.button === 'double' ? msg.button : 'left';
-      this.sendInputCommand(`CLICK|${x.toFixed(4)}|${y.toFixed(4)}|${btn}`);
+      const { w, h } = getPrimaryPhysicalScreenSize();
+      nativeMoveCursor(clamp01(Number(msg.x)) * w, clamp01(Number(msg.y)) * h);
+      if (msg.button === 'right') nativeMouseClick('right', 'click');
+      else if (msg.button === 'double') nativeMouseClick('left', 'double');
+      else nativeMouseClick('left', 'click');
     } else if (type === 'mousedown') {
-      const x = clamp01(Number(msg.x));
-      const y = clamp01(Number(msg.y));
-      this.sendInputCommand(`DOWN|${x.toFixed(4)}|${y.toFixed(4)}`);
+      const { w, h } = getPrimaryPhysicalScreenSize();
+      nativeMoveCursor(clamp01(Number(msg.x)) * w, clamp01(Number(msg.y)) * h);
+      nativeMouseClick('left', 'down');
     } else if (type === 'mouseup') {
-      const x = clamp01(Number(msg.x));
-      const y = clamp01(Number(msg.y));
-      this.sendInputCommand(`UP|${x.toFixed(4)}|${y.toFixed(4)}`);
+      const { w, h } = getPrimaryPhysicalScreenSize();
+      nativeMoveCursor(clamp01(Number(msg.x)) * w, clamp01(Number(msg.y)) * h);
+      nativeMouseClick('left', 'up');
     } else if (type === 'wheel') {
       const delta = Math.max(-600, Math.min(600, Math.round(Number(msg.deltaY) || 0)));
-      if (delta !== 0) this.sendInputCommand(`WHEEL|${delta}`);
+      if (delta !== 0) nativeMouseWheel(delta);
     } else if (type === 'hotkey') {
       const key = String(msg.key || '');
       const vks = HOTKEY_MAP[key];
       if (vks && vks.length > 0) {
-        this.sendInputCommand(`KEYS|${vks.join(',')}`);
+        nativeSendKeyCombo(vks);
       }
     } else if (type === 'text') {
       const text = String(msg.text || '');
       if (text) {
         try {
           clipboard.writeText(text);
-          this.sendInputCommand('KEYS|17,86');
+          nativeSendKeyCombo([0x11, 0x56]);
         } catch {
           // ignore
         }
       }
     }
-  }
-
-  private ensureInputHelper(): void {
-    if (this.inputProc && !this.inputProc.killed) return;
-    try {
-      const proc = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', psEncoded(PS_INPUT_SCRIPT)],
-        { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] }
-      );
-      proc.on('error', () => {
-        if (this.inputProc === proc) this.inputProc = null;
-      });
-      proc.stdin.on('error', () => {
-        if (this.inputProc === proc) this.killInputHelper();
-      });
-      proc.on('exit', () => {
-        if (this.inputProc === proc) this.inputProc = null;
-      });
-      this.inputProc = proc;
-    } catch {
-      this.inputProc = null;
-    }
-  }
-
-  private sendInputCommand(line: string): void {
-    this.ensureInputHelper();
-    try {
-      this.inputProc?.stdin?.write(line + '\n');
-    } catch {
-      this.killInputHelper();
-    }
-  }
-
-  private killInputHelper(): void {
-    if (this.inputProc) {
-      try {
-        this.inputProc.kill();
-      } catch {
-        // ignore
-      }
-      this.inputProc = null;
-    }
-  }
-
-  private startCaptureHelper(): void {
-    this.killCaptureHelper();
-    if (process.platform !== 'win32') return;
-    const targetW = this.streamQuality === 'best' ? 1440 : this.streamQuality === 'speed' ? 854 : 1152;
-    const jpegQ = this.streamQuality === 'best' ? 72 : this.streamQuality === 'speed' ? 48 : 60;
-    const intervalMs = this.streamQuality === 'best' ? 90 : 75;
-
-    const script = buildPsCaptureScript(targetW, jpegQ, intervalMs);
-    this.capBuf = Buffer.alloc(0);
-
-    try {
-      logHost(`startCaptureHelper targetW=${targetW} jpegQ=${jpegQ} intervalMs=${intervalMs}`);
-      const proc = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', psEncoded(script)],
-        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
-      );
-      let firstLogged = false;
-      let gdiErrCount = 0;
-      proc.stderr.on('data', (d: Buffer) => {
-        const s = d.toString('utf8').trim();
-        if (!s || s.startsWith('#< CLIXML')) return;
-        gdiErrCount += 1;
-        if (gdiErrCount >= 5 && !firstLogged && this.streaming) {
-          this.sendJson({
-            type: 'error',
-            code: 'SCREEN_UNAVAILABLE',
-            message: '目标电脑当前处于锁屏或屏幕休眠状态，暂无法采集画面，请解锁电脑桌面后重试',
-          });
-          this.stopStreaming(true);
-        }
-      });
-      proc.stdout.on('data', (chunk: Buffer) => {
-        if (!this.streaming) return;
-        this.capBuf = this.capBuf.length === 0 ? chunk : Buffer.concat([this.capBuf, chunk]);
-        while (this.capBuf.length >= 4) {
-          const frameLen = this.capBuf.readUInt32LE(0);
-          if (frameLen === 0 || frameLen > 2 * 1024 * 1024) {
-            logHost(`capture bad frameLen=${frameLen}, resetting buffer`);
-            this.capBuf = Buffer.alloc(0);
-            break;
-          }
-          if (this.capBuf.length < 4 + frameLen) break;
-          const frame = Buffer.from(this.capBuf.subarray(4, 4 + frameLen));
-          this.capBuf = this.capBuf.subarray(4 + frameLen);
-          if (!firstLogged) {
-            firstLogged = true;
-            this.captureReady = true;
-            this.captureRestartCount = 0;
-            // Hand off streaming completely to persistent GDI+ capturer and stop WGC polling
-            if (this.wgcTimer) {
-              clearTimeout(this.wgcTimer);
-              this.wgcTimer = null;
-            }
-            logHost(`capture first JPEG frame bytes=${frame.length} hdr=${frame.subarray(0, 2).toString('hex')}`);
-          }
-          this.sendBinary(frame);
-        }
-      });
-      proc.on('error', () => {
-        if (this.captureProc === proc) {
-          this.captureProc = null;
-          this.captureReady = false;
-        }
-      });
-      proc.on('exit', (code) => {
-        logHost(`captureProc exited code=${code}`);
-        if (this.captureProc === proc) {
-          this.captureProc = null;
-          this.captureReady = false;
-        }
-      });
-      this.captureProc = proc;
-    } catch (err) {
-      logHost(`captureProc spawn error: ${String(err)}`);
-      this.captureProc = null;
-      this.captureReady = false;
-    }
-  }
-
-  private killCaptureHelper(): void {
-    if (this.captureProc) {
-      try {
-        this.captureProc.kill();
-      } catch {
-        // ignore
-      }
-      this.captureProc = null;
-    }
-    this.captureReady = false;
-    this.capBuf = Buffer.alloc(0);
   }
 
   private startStreaming(
@@ -823,9 +554,6 @@ export class MobileRemoteHost {
     if (this.webrtcFallbackTimer) {
       clearTimeout(this.webrtcFallbackTimer);
       this.webrtcFallbackTimer = null;
-    }
-    if (mode !== 'view' && process.platform === 'win32') {
-      this.ensureInputHelper();
     }
     this.cb.onSessionStart({ clientName, mode });
 
@@ -897,7 +625,7 @@ export class MobileRemoteHost {
       clearTimeout(this.wgcTimer);
       this.wgcTimer = null;
     }
-    this.killCaptureHelper();
+    this.captureReady = false;
   }
 
   private startFrameWatchdog(): void {
@@ -915,9 +643,6 @@ export class MobileRemoteHost {
       this.wgcGeneration += 1;
       this.wgcBusy = false;
       this.scheduleWgcFrame(20);
-      if (this.captureRestartCount >= 2 && process.platform === 'win32' && !this.captureProc) {
-        this.startCaptureHelper();
-      }
     }, 2000);
     if (this.frameWatchdogTimer.unref) this.frameWatchdogTimer.unref();
   }
@@ -976,15 +701,24 @@ export class MobileRemoteHost {
           logHost(`WGC empty thumbnail JPEG (count=${this.wgcFailCount})`);
         }
       }
-      if (this.wgcFailCount >= 3 && !this.captureProc && process.platform === 'win32') {
-        logHost('WGC failed 3 times, falling back to GDI+ capture helper');
-        this.startCaptureHelper();
+      if (this.wgcFailCount >= 5 && this.streaming) {
+        this.sendJson({
+          type: 'error',
+          code: 'SCREEN_UNAVAILABLE',
+          message: '目标电脑当前处于锁屏或屏幕休眠状态，暂无法采集画面，请解锁电脑桌面后重试',
+        });
+        this.stopStreaming(true);
       }
     } catch (err) {
       this.wgcFailCount += 1;
       logHost(`WGC error (${this.wgcFailCount}): ${String(err)}`);
-      if (this.wgcFailCount >= 3 && !this.captureProc && process.platform === 'win32') {
-        this.startCaptureHelper();
+      if (this.wgcFailCount >= 5 && this.streaming) {
+        this.sendJson({
+          type: 'error',
+          code: 'SCREEN_UNAVAILABLE',
+          message: '目标电脑当前处于锁屏或屏幕休眠状态，暂无法采集画面，请解锁电脑桌面后重试',
+        });
+        this.stopStreaming(true);
       }
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);

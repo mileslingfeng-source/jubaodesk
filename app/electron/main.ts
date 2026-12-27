@@ -21,6 +21,7 @@ import {
 } from './engine';
 import { desktopTelemetry } from './telemetry';
 import { MobileRemoteHost } from './mobile-host';
+import { findAndHideCmPids } from './win32-native';
 
 let mainWindow: BrowserWindow | null = null;
 let hudWindow: BrowserWindow | null = null;
@@ -681,7 +682,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
-        version: app.getVersion() || '1.9.0',
+        version: app.getVersion() || '1.9.1',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -716,70 +717,37 @@ async function resolveSavedQuickPassword(cleanId: string): Promise<string> {
   return '';
 }
 
-function pollIncomingRemoteSession(): void {
+async function pollIncomingRemoteSession(): Promise<void> {
   if (process.platform !== 'win32' || incomingPollBusy) return;
   incomingPollBusy = true;
-  const csharp =
-    'public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); ' +
-    '[DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); ' +
-    '[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); ' +
-    '[DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd); ' +
-    '[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd); ' +
-    'public static int HideByPids(uint[] pids) { ' +
-    '  int hidden = 0; ' +
-    '  EnumWindows((h, l) => { ' +
-    '    uint p; GetWindowThreadProcessId(h, out p); ' +
-    '    if (Array.IndexOf(pids, p) >= 0 && IsWindowVisible(h)) { ShowWindow(h, 0); hidden++; } ' +
-    '    return true; ' +
-    '  }, IntPtr.Zero); ' +
-    '  return hidden; ' +
-    '}';
-  const ps = [
-    `$ProgressPreference = 'SilentlyContinue'`,
-    `$procs = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--cm' }`,
-    `if ($procs) {`,
-    `  $pids = [uint32[]]@($procs | ForEach-Object { [uint32]$_.ProcessId })`,
-    `  try {`,
-    `    $sig = '${csharp}'`,
-    `    if (-not ('Win32.JbCmHide2' -as [type])) { Add-Type -MemberDefinition $sig -Name 'JbCmHide2' -Namespace 'Win32' | Out-Null }`,
-    `    [void][Win32.JbCmHide2]::HideByPids($pids)`,
-    `  } catch {}`,
-    `  Write-Output ("CMPID=" + $pids[0])`,
-    `}`,
-  ].join('\n');
-  const encoded = Buffer.from(ps, 'utf16le').toString('base64');
-
-  execFile(
-    'powershell.exe',
-    ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
-    { timeout: 3500, windowsHide: true },
-    async (err, stdout) => {
-      incomingPollBusy = false;
-      if (err) return;
-      const m = String(stdout || '').match(/CMPID=(\d+)/);
-      const cmPid = m ? Number(m[1]) : 0;
-      if (cmPid > 0) {
-        if (!activeHudSession || activeHudSession.pid !== cmPid) {
-          const myId = await getDeviceId().catch(() => '');
-          openSessionHud({
-            remoteId: myId,
-            alias: '正在被远程控制',
-            mode: 'desktop',
-            startedAt: Date.now(),
-            pid: cmPid,
-          });
-        }
-      } else if (activeHudSession && !mobileSessionActive) {
-        closeSessionHud();
-        rotateRandomPasswordIfNeeded().catch(() => {});
+  try {
+    const cmPids = findAndHideCmPids();
+    const cmPid = cmPids.length > 0 ? cmPids[0] : 0;
+    if (cmPid > 0) {
+      if (!activeHudSession || activeHudSession.pid !== cmPid) {
+        const myId = await getDeviceId().catch(() => '');
+        openSessionHud({
+          remoteId: myId,
+          alias: '正在被远程控制',
+          mode: 'desktop',
+          startedAt: Date.now(),
+          pid: cmPid,
+        });
       }
+    } else if (activeHudSession && !mobileSessionActive) {
+      closeSessionHud();
+      rotateRandomPasswordIfNeeded().catch(() => {});
     }
-  );
+  } catch {
+    // ignore transient native errors
+  } finally {
+    incomingPollBusy = false;
+  }
 }
 
 app.whenReady().then(async () => {
   const initPrefs = getPreferences();
-  desktopTelemetry.init(app.getVersion() || '1.9.0', initPrefs.telemetryOptIn);
+  desktopTelemetry.init(app.getVersion() || '1.9.1', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -814,7 +782,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.9.0',
+    getAppVersion: () => app.getVersion() || '1.9.1',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -930,7 +898,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.9.0',
+    version: app.getVersion() || '1.9.1',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -947,7 +915,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.9.0';
+  const currentVersion = app.getVersion() || '1.9.1';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
