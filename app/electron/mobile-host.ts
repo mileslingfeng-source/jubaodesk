@@ -52,6 +52,7 @@ function psEncoded(script: string): string {
 }
 
 const PS_INPUT_SCRIPT = `
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -121,6 +122,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 
 function buildPsCaptureScript(targetW: number, jpegQuality: number, intervalMs: number): string {
   return `
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @"
 using System;
@@ -212,10 +214,15 @@ export class MobileRemoteHost {
   private inputProc: ChildProcess | null = null;
   private captureProc: ChildProcess | null = null;
   private capBuf: Buffer = Buffer.alloc(0);
+  private captureReady = false;
   private wgcTimer: NodeJS.Timeout | null = null;
   private wgcBusy = false;
+  private wgcGeneration = 0;
   private wgcFirstLogged = false;
   private wgcFailCount = 0;
+  private frameWatchdogTimer: NodeJS.Timeout | null = null;
+  private lastFrameSentAt = 0;
+  private captureRestartCount = 0;
 
   constructor(cb: MobileHostCallbacks) {
     this.cb = cb;
@@ -402,9 +409,13 @@ export class MobileRemoteHost {
 
   private sendBinary(buf: Buffer): void {
     if (!this.connected || !this.socket || this.socket.destroyed) return;
-    if (this.socket.writableLength > 512 * 1024) return;
+    if (this.socket.writableLength > 512 * 1024) {
+      this.lastFrameSentAt = Date.now();
+      return;
+    }
     try {
       this.socket.write(encodeClientFrame(0x2, buf));
+      this.lastFrameSentAt = Date.now();
     } catch {
       this.closeSocket();
     }
@@ -620,22 +631,36 @@ export class MobileRemoteHost {
           this.capBuf = this.capBuf.subarray(4 + frameLen);
           if (!firstLogged) {
             firstLogged = true;
+            this.captureReady = true;
+            this.captureRestartCount = 0;
+            // Hand off streaming completely to persistent GDI+ capturer and stop WGC polling
+            if (this.wgcTimer) {
+              clearTimeout(this.wgcTimer);
+              this.wgcTimer = null;
+            }
             logHost(`capture first JPEG frame bytes=${frame.length} hdr=${frame.subarray(0, 2).toString('hex')}`);
           }
           this.sendBinary(frame);
         }
       });
       proc.on('error', () => {
-        if (this.captureProc === proc) this.captureProc = null;
+        if (this.captureProc === proc) {
+          this.captureProc = null;
+          this.captureReady = false;
+        }
       });
       proc.on('exit', (code) => {
         logHost(`captureProc exited code=${code}`);
-        if (this.captureProc === proc) this.captureProc = null;
+        if (this.captureProc === proc) {
+          this.captureProc = null;
+          this.captureReady = false;
+        }
       });
       this.captureProc = proc;
     } catch (err) {
       logHost(`captureProc spawn error: ${String(err)}`);
       this.captureProc = null;
+      this.captureReady = false;
     }
   }
 
@@ -648,13 +673,19 @@ export class MobileRemoteHost {
       }
       this.captureProc = null;
     }
+    this.captureReady = false;
     this.capBuf = Buffer.alloc(0);
   }
 
   private startStreaming(clientName: string, mode: 'desktop' | 'file' | 'view'): void {
     this.streaming = true;
+    this.wgcGeneration += 1;
+    this.wgcBusy = false;
     this.wgcFirstLogged = false;
     this.wgcFailCount = 0;
+    this.captureReady = false;
+    this.captureRestartCount = 0;
+    this.lastFrameSentAt = Date.now();
     if (mode !== 'view' && process.platform === 'win32') {
       this.ensureInputHelper();
     }
@@ -673,15 +704,38 @@ export class MobileRemoteHost {
 
     logHost(`startStreaming WGC primary real=${realW}x${realH} quality=${this.streamQuality}`);
     this.scheduleWgcFrame(10);
+    this.startFrameWatchdog();
+  }
+
+  private startFrameWatchdog(): void {
+    if (this.frameWatchdogTimer) {
+      clearInterval(this.frameWatchdogTimer);
+      this.frameWatchdogTimer = null;
+    }
+    this.frameWatchdogTimer = setInterval(() => {
+      if (!this.streaming || !this.connected) return;
+      const stallMs = Date.now() - this.lastFrameSentAt;
+      if (stallMs <= 3500) return;
+      this.lastFrameSentAt = Date.now();
+      this.captureRestartCount += 1;
+      logHost(`frame stall detected (${stallMs}ms), recovering capturer (attempt=${this.captureRestartCount})`);
+      this.wgcGeneration += 1;
+      this.wgcBusy = false;
+      this.scheduleWgcFrame(20);
+      if (this.captureRestartCount >= 2 && process.platform === 'win32' && !this.captureProc) {
+        this.startCaptureHelper();
+      }
+    }, 2000);
+    if (this.frameWatchdogTimer.unref) this.frameWatchdogTimer.unref();
   }
 
   private scheduleWgcFrame(delayMs: number): void {
-    if (!this.streaming) return;
+    if (!this.streaming || this.captureReady) return;
     if (this.wgcTimer) clearTimeout(this.wgcTimer);
     this.wgcTimer = setTimeout(() => {
       this.captureWgcFrame().finally(() => {
-        if (this.streaming && !this.captureProc) {
-          const interval = this.streamQuality === 'best' ? 95 : 75;
+        if (this.streaming && !this.captureReady) {
+          const interval = this.streamQuality === 'best' ? 120 : this.streamQuality === 'speed' ? 85 : 100;
           this.scheduleWgcFrame(interval);
         }
       });
@@ -689,9 +743,11 @@ export class MobileRemoteHost {
   }
 
   private async captureWgcFrame(): Promise<void> {
-    if (!this.streaming || !this.connected || this.wgcBusy) return;
+    if (!this.streaming || !this.connected || this.captureReady || this.wgcBusy) return;
     if (this.socket && this.socket.writableLength > 256 * 1024) return;
     this.wgcBusy = true;
+    const gen = this.wgcGeneration;
+    let timeoutHandle: NodeJS.Timeout | null = null;
     try {
       const disp = screen.getPrimaryDisplay();
       const aspect = disp.size.width / Math.max(1, disp.size.height);
@@ -699,12 +755,18 @@ export class MobileRemoteHost {
       const targetH = Math.max(320, Math.round(targetW / aspect));
       const jpegQ = this.streamQuality === 'best' ? 72 : this.streamQuality === 'speed' ? 48 : 60;
 
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: { width: targetW, height: targetH },
-        fetchWindowIcons: false,
-      });
-      if (!sources || sources.length === 0 || !this.streaming) {
+      const sources = await Promise.race([
+        desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: targetW, height: targetH },
+          fetchWindowIcons: false,
+        }),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => reject(new Error('WGC_TIMEOUT')), 2000);
+        }),
+      ]);
+      if (gen !== this.wgcGeneration || !this.streaming || this.captureReady) return;
+      if (!sources || sources.length === 0) {
         this.wgcFailCount += 1;
         logHost(`WGC returned empty sources (count=${this.wgcFailCount})`);
       } else {
@@ -721,23 +783,32 @@ export class MobileRemoteHost {
           logHost(`WGC empty thumbnail JPEG (count=${this.wgcFailCount})`);
         }
       }
-      if (this.wgcFailCount >= 3 && !this.captureProc) {
+      if (this.wgcFailCount >= 3 && !this.captureProc && process.platform === 'win32') {
         logHost('WGC failed 3 times, falling back to GDI+ capture helper');
         this.startCaptureHelper();
       }
     } catch (err) {
       this.wgcFailCount += 1;
       logHost(`WGC error (${this.wgcFailCount}): ${String(err)}`);
-      if (this.wgcFailCount >= 3 && !this.captureProc) {
+      if (this.wgcFailCount >= 3 && !this.captureProc && process.platform === 'win32') {
         this.startCaptureHelper();
       }
     } finally {
-      this.wgcBusy = false;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (gen === this.wgcGeneration) {
+        this.wgcBusy = false;
+      }
     }
   }
 
   private stopStreaming(notify: boolean): void {
     this.streaming = false;
+    this.wgcGeneration += 1;
+    this.wgcBusy = false;
+    if (this.frameWatchdogTimer) {
+      clearInterval(this.frameWatchdogTimer);
+      this.frameWatchdogTimer = null;
+    }
     if (this.wgcTimer) {
       clearTimeout(this.wgcTimer);
       this.wgcTimer = null;

@@ -135,7 +135,8 @@ export function MobileRemoteSession({
   const [activeTicket, setActiveTicket] = useState(sessionTicket);
   const [reconnecting, setReconnecting] = useState(false);
 
-  const [frameUrl, setFrameUrl] = useState<string>('');
+  const [hasFrame, setHasFrame] = useState(false);
+  const [frameSize, setFrameSize] = useState<{ w: number; h: number } | null>(null);
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [cursor, setCursor] = useState({ x: 0.5, y: 0.5 });
@@ -176,10 +177,11 @@ export function MobileRemoteSession({
 
   // Core refs
   const wsRef = useRef<WebSocket | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const currentUrlRef = useRef<string>('');
-  const pendingRevokeUrlRef = useRef<string>('');
+  const latestBlobRef = useRef<Blob | null>(null);
+  const decodingRef = useRef(false);
+  const mountedRef = useRef(true);
   const startedAt = useRef(Date.now());
   const frameCountRef = useRef(0);
   const lastMoveSentRef = useRef(0);
@@ -231,11 +233,11 @@ export function MobileRemoteSession({
       return { scale: 1, tx: 0, ty: 0 };
     }
     const stage = stageRef.current;
-    const img = imgRef.current;
+    const canvas = canvasRef.current;
     const stageW = stage?.clientWidth || window.innerWidth;
     const stageH = stage?.clientHeight || window.innerHeight;
-    const baseW = img?.offsetWidth || stageW;
-    const baseH = img?.offsetHeight || stageH;
+    const baseW = canvas?.offsetWidth || stageW;
+    const baseH = canvas?.offsetHeight || stageH;
 
     const maxTx = Math.max(0, (baseW * clampedScale - stageW) / 2);
     const maxTy = Math.max(0, (baseH * clampedScale - stageH) / 2);
@@ -394,20 +396,88 @@ export function MobileRemoteSession({
       setStatusMsg('已连接中继，等待桌面首帧画面...');
     };
 
+    mountedRef.current = true;
+    let closed = false;
+
+    const drawToCanvas = (drawable: CanvasImageSource, w: number, h: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas || closed || !mountedRef.current) return;
+      if (w <= 0 || h <= 0) return;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        setFrameSize({ w, h });
+      }
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.drawImage(drawable, 0, 0, w, h);
+      }
+      frameCountRef.current += 1;
+      setHasFrame((prev) => (prev ? prev : true));
+      setConnState((prev) => (prev === 'streaming' ? prev : 'streaming'));
+    };
+
+    const decodeViaImg = (blob: Blob): Promise<void> =>
+      new Promise((resolve) => {
+        const url = URL.createObjectURL(blob);
+        const im = new Image();
+        im.onload = () => {
+          try {
+            drawToCanvas(im, im.naturalWidth, im.naturalHeight);
+          } finally {
+            URL.revokeObjectURL(url);
+            resolve();
+          }
+        };
+        im.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        im.src = url;
+      });
+
+    const pumpDecode = () => {
+      if (decodingRef.current || closed || !mountedRef.current) return;
+      const nextBlob = latestBlobRef.current;
+      if (!nextBlob) return;
+      latestBlobRef.current = null;
+      decodingRef.current = true;
+
+      const finish = () => {
+        decodingRef.current = false;
+        if (!closed && mountedRef.current && latestBlobRef.current) {
+          pumpDecode();
+        }
+      };
+
+      if (typeof createImageBitmap === 'function') {
+        createImageBitmap(nextBlob)
+          .then((bmp) => {
+            try {
+              drawToCanvas(bmp, bmp.width, bmp.height);
+            } finally {
+              bmp.close();
+            }
+          })
+          .catch(() => decodeViaImg(nextBlob))
+          .finally(finish);
+      } else {
+        decodeViaImg(nextBlob).finally(finish);
+      }
+    };
+
     ws.onmessage = (evt) => {
-      if (evt.data instanceof Blob) {
+      if (evt.data instanceof Blob || evt.data instanceof ArrayBuffer) {
         gotFirstFrame = true;
         clearFirstFrameTimer();
-        const nextUrl = URL.createObjectURL(evt.data);
-        // Defer revoking previous Blob URL until the new <img> finishes loading (prevents WKWebView flicker)
-        if (pendingRevokeUrlRef.current && pendingRevokeUrlRef.current !== currentUrlRef.current) {
-          URL.revokeObjectURL(pendingRevokeUrlRef.current);
-        }
-        pendingRevokeUrlRef.current = currentUrlRef.current;
-        currentUrlRef.current = nextUrl;
-        setFrameUrl(nextUrl);
-        frameCountRef.current += 1;
-        setConnState('streaming');
+        // Explicitly tag MIME as image/jpeg and use latest-frame-wins offscreen decode
+        // so iOS WKWebView never cancels in-flight decodes or freezes on frame #1
+        const raw = evt.data;
+        latestBlobRef.current =
+          raw instanceof Blob && raw.type === 'image/jpeg'
+            ? raw
+            : new Blob([raw], { type: 'image/jpeg' });
+        pumpDecode();
         return;
       }
       if (typeof evt.data === 'string') {
@@ -444,6 +514,10 @@ export function MobileRemoteSession({
     };
 
     return () => {
+      closed = true;
+      mountedRef.current = false;
+      latestBlobRef.current = null;
+      decodingRef.current = false;
       window.clearInterval(pingTimer);
       clearFirstFrameTimer();
       try {
@@ -452,23 +526,8 @@ export function MobileRemoteSession({
         // ignore
       }
       wsRef.current = null;
-      if (pendingRevokeUrlRef.current) {
-        URL.revokeObjectURL(pendingRevokeUrlRef.current);
-        pendingRevokeUrlRef.current = '';
-      }
-      if (currentUrlRef.current) {
-        URL.revokeObjectURL(currentUrlRef.current);
-        currentUrlRef.current = '';
-      }
     };
   }, [remoteId, activeTicket, mode, quality, retrySeq]);
-
-  const handleImgLoad = useCallback(() => {
-    if (pendingRevokeUrlRef.current && pendingRevokeUrlRef.current !== currentUrlRef.current) {
-      URL.revokeObjectURL(pendingRevokeUrlRef.current);
-      pendingRevokeUrlRef.current = '';
-    }
-  }, []);
 
   // Reconnect with fresh sessionTicket if onReconnect callback is provided
   const handleReconnect = useCallback(async () => {
@@ -526,7 +585,7 @@ export function MobileRemoteSession({
   };
 
   const mapPointToNormalized = (clientX: number, clientY: number): { x: number; y: number } => {
-    const el = imgRef.current || stageRef.current;
+    const el = canvasRef.current || stageRef.current;
     if (!el) return cursorRef.current;
     const rect = el.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
@@ -540,10 +599,10 @@ export function MobileRemoteSession({
       const cur = transformRef.current;
       if (cur.scale <= 1.05) return;
       const stage = stageRef.current;
-      const img = imgRef.current;
-      if (!stage || !img) return;
+      const canvas = canvasRef.current;
+      if (!stage || !canvas) return;
       const stageRect = stage.getBoundingClientRect();
-      const imgRect = img.getBoundingClientRect();
+      const imgRect = canvas.getBoundingClientRect();
       const screenX = imgRect.left + pt.x * imgRect.width;
       const screenY = imgRect.top + pt.y * imgRect.height;
 
@@ -703,7 +762,7 @@ export function MobileRemoteSession({
     if (touchMode === 'direct') {
       nextPt = mapPointToNormalized(t.clientX, t.clientY);
     } else if (lastTouchRef.current) {
-      const rect = (stageRef.current || imgRef.current)?.getBoundingClientRect();
+      const rect = (stageRef.current || canvasRef.current)?.getBoundingClientRect();
       const w = Math.max(240, rect?.width || 390);
       const h = Math.max(240, rect?.height || 600);
       const dxPx = t.clientX - lastTouchRef.current.x;
@@ -991,37 +1050,46 @@ export function MobileRemoteSession({
         onTouchCancel={handleTouchCancel}
         className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black touch-none"
       >
-        {frameUrl && (
-          <div
-            style={{
-              transform: `translate3d(${viewport.tx}px, ${viewport.ty}px, 0) scale(${viewport.scale})`,
-              transformOrigin: 'center center',
-            }}
-            className="relative flex max-h-full max-w-full items-center justify-center will-change-transform"
-          >
-            <img
-              ref={imgRef}
-              src={frameUrl}
-              onLoad={handleImgLoad}
-              alt="远程桌面实时画面"
-              draggable={false}
-              className="pointer-events-none max-h-dvh max-w-screen object-contain"
-            />
-            {mode !== 'view' && (
-              <div
-                style={{
-                  left: `${cursor.x * 100}%`,
-                  top: `${cursor.y * 100}%`,
-                  transform: `translate(-50%, -50%) scale(${1 / viewport.scale})`,
-                }}
-                className="pointer-events-none absolute"
-              >
-                <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.85)]" />
-                <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
-              </div>
-            )}
-          </div>
-        )}
+        <div
+          style={{
+            transform: `translate3d(${viewport.tx}px, ${viewport.ty}px, 0) scale(${viewport.scale})`,
+            transformOrigin: 'center center',
+            visibility: hasFrame ? 'visible' : 'hidden',
+          }}
+          className="relative flex max-h-full max-w-full items-center justify-center will-change-transform"
+        >
+          <canvas
+            ref={canvasRef}
+            style={
+              frameSize
+                ? (() => {
+                    const vw = stageRef.current?.clientWidth || window.innerWidth;
+                    const vh = stageRef.current?.clientHeight || window.innerHeight;
+                    const ratio = Math.min(vw / frameSize.w, vh / frameSize.h);
+                    return {
+                      width: `${Math.round(frameSize.w * ratio)}px`,
+                      height: `${Math.round(frameSize.h * ratio)}px`,
+                    };
+                  })()
+                : undefined
+            }
+            aria-label="远程桌面实时画面"
+            className="pointer-events-none block"
+          />
+          {hasFrame && mode !== 'view' && (
+            <div
+              style={{
+                left: `${cursor.x * 100}%`,
+                top: `${cursor.y * 100}%`,
+                transform: `translate(-50%, -50%) scale(${1 / viewport.scale})`,
+              }}
+              className="pointer-events-none absolute"
+            >
+              <div className="h-5 w-5 rounded-full border-2 border-sky-400 bg-sky-400/25 shadow-[0_0_12px_rgba(56,189,248,0.85)]" />
+              <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Minimal Top-Left Status Pill (<=24px, pointer-events-none, auto-fades after 4s streaming) */}
