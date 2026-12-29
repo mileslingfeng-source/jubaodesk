@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Copy,
@@ -7,6 +7,7 @@ import {
   EyeOff,
   RefreshCw,
   Monitor,
+  Smartphone,
   FolderSync,
   ScanEye,
   ArrowRight,
@@ -16,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import heroEmptyImg from '../assets/hero-empty.jpg';
-import type { BootstrapData, SessionRecord } from '../types';
+import type { BootstrapData, ManagedDevice, SessionRecord } from '../types';
 
 interface Props {
   data: BootstrapData;
@@ -57,11 +58,42 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
   const [fixedPwdInput, setFixedPwdInput] = useState(data.fixedPassword || '');
   const [recentPwdItem, setRecentPwdItem] = useState<SessionRecord | null>(null);
   const [recentPwdInput, setRecentPwdInput] = useState('');
+  const [deviceMap, setDeviceMap] = useState<Record<string, ManagedDevice>>({});
+
+  useEffect(() => {
+    let alive = true;
+    const loadDeviceStatuses = async () => {
+      try {
+        const res = await window.jubaodesk.listDevices({ page: 1, pageSize: 100 });
+        if (!alive || !res?.ok || !Array.isArray(res.devices)) return;
+        const next: Record<string, ManagedDevice> = {};
+        for (const d of res.devices) {
+          const clean = String(d.remoteId || '').replace(/\D/g, '');
+          if (clean) next[clean] = d;
+        }
+        setDeviceMap(next);
+      } catch {
+        // non-fatal status refresh
+      }
+    };
+    loadDeviceStatuses();
+    const timer = window.setInterval(loadDeviceStatuses, 15000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [data.authUser?.id]);
 
   const recentHistory = data.history.filter((h) => h.id.replace(/\D/g, '') !== data.deviceId.replace(/\D/g, ''));
 
   const handleRecentClick = async (item: SessionRecord) => {
-    const res = await onConnect(item.id, item.mode, undefined, item.alias);
+    const clean = item.id.replace(/\D/g, '');
+    const saved = deviceMap[clean];
+    if (saved && !saved.isOnline) {
+      onToast(`设备「${saved.name || item.alias}」当前已离线，无法发起连接`);
+      return;
+    }
+    const res = await onConnect(item.id, item.mode, undefined, saved?.name || item.alias);
     if (res?.needPassword) {
       setRecentPwdItem(item);
       setRecentPwdInput('');
@@ -381,26 +413,73 @@ export function RemoteView({ data, onToast, onRefreshPassword, onSaveQuickAccess
           </div>
         ) : (
           <div className="mt-3 grid grid-cols-3 gap-3">
-            {recentHistory.slice(0, 6).map((item) => (
-              <button
-                key={item.id}
-                onClick={() => handleRecentClick(item)}
-                className="group flex items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 text-left transition-all hover:border-blue-300 hover:bg-blue-50/50 dark:border-white/[0.07] dark:bg-[#11192B]/80 dark:hover:border-sky-400/35 dark:hover:bg-[#152036]"
-              >
-                <div className="flex items-center gap-2.5">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-100 text-blue-600 dark:bg-sky-500/12 dark:text-sky-400">
-                    <Monitor className="h-4 w-4" />
-                  </span>
-                  <div>
-                    <div className="text-[13px] font-semibold text-slate-800 dark:text-white">{item.alias}</div>
-                    <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{formatDeviceId(item.id)}</div>
+            {recentHistory.slice(0, 6).map((item) => {
+              const clean = item.id.replace(/\D/g, '');
+              const saved = deviceMap[clean];
+              const isOffline = Boolean(saved && !saved.isOnline);
+              const isOnline = Boolean(saved && saved.isOnline);
+              const isMobileTarget = saved?.deviceType === 'android' || saved?.deviceType === 'ios';
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={isOffline}
+                  onClick={() => handleRecentClick(item)}
+                  className={`group flex items-center justify-between rounded-xl border p-3.5 text-left transition-all ${
+                    isOffline
+                      ? 'cursor-not-allowed border-slate-200/70 bg-slate-50/50 opacity-70 dark:border-white/[0.05] dark:bg-[#11192B]/40'
+                      : 'border-slate-200/80 bg-slate-50/80 hover:border-blue-300 hover:bg-blue-50/50 dark:border-white/[0.07] dark:bg-[#11192B]/80 dark:hover:border-sky-400/35 dark:hover:bg-[#152036]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                        isOffline
+                          ? 'bg-slate-200/80 text-slate-500 dark:bg-white/[0.07] dark:text-slate-400'
+                          : 'bg-blue-100 text-blue-600 dark:bg-sky-500/12 dark:text-sky-400'
+                      }`}
+                    >
+                      {isMobileTarget ? <Smartphone className="h-4 w-4" /> : <Monitor className="h-4 w-4" />}
+                      {saved && (
+                        <span
+                          className={`absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-[#11192B] ${
+                            isOnline ? 'bg-emerald-500' : 'bg-slate-400'
+                          }`}
+                        />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`truncate text-[13px] font-semibold ${
+                            isOffline ? 'text-slate-500 dark:text-slate-400' : 'text-slate-800 dark:text-white'
+                          }`}
+                        >
+                          {saved?.name || item.alias}
+                        </span>
+                        {isOffline && (
+                          <span className="shrink-0 rounded bg-slate-200/90 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-400">
+                            已离线
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {formatDeviceId(item.id)}
+                      </div>
+                    </div>
                   </div>
-                </div>
-                <span className="text-[11px] font-semibold text-blue-600 opacity-0 transition-opacity group-hover:opacity-100 dark:text-sky-400">
-                  连接 →
-                </span>
-              </button>
-            ))}
+                  {isOffline ? (
+                    <span className="shrink-0 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                      离线
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-[11px] font-semibold text-blue-600 opacity-0 transition-opacity group-hover:opacity-100 dark:text-sky-400">
+                      连接 →
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
         )}
       </motion.section>

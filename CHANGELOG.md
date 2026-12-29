@@ -4,6 +4,14 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.9.2] — 2026-12-29 (Recent Connections Offline Badge & iOS Podspec Fix)
+
+### Fixed & Improved
+- **Recent Connections Offline Status (`app/src/components/RemoteView.tsx`)**: Added live 15-second device status sync for the "最近的连接" cards — offline devices now display a clear gray `已离线` small badge + status dot and disable click-to-connect, while mobile targets render the `Smartphone` icon.
+- **iOS Capacitor Podspec Name Fix (`mobile/plugins/jubaodesk-ios-host/JubaodeskIosHost.podspec`)**: Renamed podspec file and `s.name` from `JubaoDeskIosHost` to `JubaodeskIosHost` to match Capacitor 6's auto-derived pod name from `jubaodesk-ios-host`.
+
+---
+
 ## [v1.9.1] — 2026-12-28 (Zero-PowerShell Native Win32 Engine & Anti-AV False-Positive Fix)
 
 ### Fixed & Hardened
