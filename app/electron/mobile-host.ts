@@ -587,14 +587,14 @@ export class MobileRemoteHost {
             maxWidth: realW,
             maxHeight: realH,
           });
-          // Fallback to Frame-ACK JPEG if WebRTC ICE cannot establish within 6s
+          // Fallback to Frame-ACK JPEG if WebRTC ICE cannot establish within 4.5s (beats mobile timeout on weak networks)
           this.webrtcFallbackTimer = setTimeout(() => {
             this.webrtcFallbackTimer = null;
             if (this.streaming && gen === this.wgcGeneration && !this.webrtcActive) {
               this.cb.onWebRtcStop?.();
               this.activateJpegFallback();
             }
-          }, 6000);
+          }, 4500);
         })
         .catch(() => {
           if (this.streaming && gen === this.wgcGeneration) this.activateJpegFallback();

@@ -343,9 +343,14 @@ export function MobileRemoteSession({
 
   const sendCmd = useCallback((payload: Record<string, unknown>) => {
     const raw = JSON.stringify(payload);
+    const pc = pcRef.current;
+    const iceHealthy =
+      Boolean(pc) &&
+      (pc!.iceConnectionState === 'connected' || pc!.iceConnectionState === 'completed');
+
     if (payload.type === 'move') {
       const fast = dcFastRef.current;
-      if (fast && fast.readyState === 'open') {
+      if (iceHealthy && fast && fast.readyState === 'open' && fast.bufferedAmount < 4096) {
         try {
           fast.send(raw);
           return;
@@ -354,8 +359,9 @@ export function MobileRemoteSession({
         }
       }
     }
+
     const dc = dcRef.current;
-    if (dc && dc.readyState === 'open') {
+    if (iceHealthy && dc && dc.readyState === 'open' && dc.bufferedAmount < 4096) {
       try {
         dc.send(raw);
         return;
@@ -363,9 +369,14 @@ export function MobileRemoteSession({
         // fallback to WebSocket
       }
     }
+
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(raw);
+      try {
+        ws.send(raw);
+      } catch {
+        // ignore closed socket
+      }
     }
   }, []);
 
@@ -421,19 +432,66 @@ export function MobileRemoteSession({
     ws.binaryType = 'blob';
     wsRef.current = ws;
 
+    let lastWsActivityAt = Date.now();
+    let wsOpened = false;
+    let autoReconnecting = false;
+
     const pingTimer = window.setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      if (closed) return;
+      if (wsOpened && Date.now() - lastWsActivityAt > 12_000 && !autoReconnecting) {
+        // Half-open zombie WebSocket on weak 4G/Wi-Fi: refresh ticket (if expired >120s) and reconnect cleanly
+        autoReconnecting = true;
+        setConnState('connecting');
+        setStatusMsg('网络波动，正在自动恢复实时连接...');
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        if (onReconnect) {
+          onReconnect()
+            .then((freshTicket) => {
+              if (closed) return;
+              if (freshTicket && freshTicket !== activeTicket) {
+                setActiveTicket(freshTicket);
+              } else {
+                setRetrySeq((n) => n + 1);
+              }
+            })
+            .catch(() => {
+              if (!closed) setRetrySeq((n) => n + 1);
+            });
+        } else {
+          setRetrySeq((n) => n + 1);
+        }
+        return;
       }
-    }, 5000);
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        } catch {
+          // ignore
+        }
+      }
+    }, 4000);
 
     let gotFirstFrame = false;
+    let webrtcFallbackRequested = false;
+    let webrtcWatchdogTimer: number | null = null;
+
+    const clearWebRtcWatchdog = () => {
+      if (webrtcWatchdogTimer !== null) {
+        window.clearTimeout(webrtcWatchdogTimer);
+        webrtcWatchdogTimer = null;
+      }
+    };
+
     let firstFrameTimer: number | null = window.setTimeout(() => {
       if (!gotFirstFrame) {
         setConnState((prev) => (prev === 'streaming' ? prev : 'error'));
         setStatusMsg('等待目标电脑画面超时，请确认电脑已解锁桌面且已打开最新版 JubaoDesk');
       }
-    }, 10000);
+    }, 15_000);
 
     const clearFirstFrameTimer = () => {
       if (firstFrameTimer !== null) {
@@ -443,6 +501,8 @@ export function MobileRemoteSession({
     };
 
     ws.onopen = () => {
+      wsOpened = true;
+      lastWsActivityAt = Date.now();
       setStatusMsg('已连接中继，等待桌面首帧画面...');
     };
 
@@ -622,6 +682,7 @@ export function MobileRemoteSession({
             if (closed) return;
             gotFirstFrame = true;
             clearFirstFrameTimer();
+            clearWebRtcWatchdog();
             useWebRtcRef.current = true;
             setUseWebRtc(true);
             setHasFrame(true);
@@ -706,9 +767,11 @@ export function MobileRemoteSession({
     };
 
     ws.onmessage = (evt) => {
+      lastWsActivityAt = Date.now();
       if (evt.data instanceof Blob || evt.data instanceof ArrayBuffer) {
         gotFirstFrame = true;
         clearFirstFrameTimer();
+        clearWebRtcWatchdog();
         if (useWebRtcRef.current || pcRef.current) {
           closeWebRtc();
         }
@@ -739,7 +802,24 @@ export function MobileRemoteSession({
             if (Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
               iceServersRef.current = msg.iceServers as RTCIceServer[];
             }
-            setStatusMsg('握手成功，正在建立硬件加速高清视频通道...');
+            setStatusMsg('握手成功，正在建立高清视频通道...');
+            // Fast fallback on weak networks: if WebRTC first frame doesn't arrive within 4.5s, switch to compatible JPEG stream before 15s timeout
+            clearWebRtcWatchdog();
+            webrtcWatchdogTimer = window.setTimeout(() => {
+              webrtcWatchdogTimer = null;
+              if (!closed && !gotFirstFrame && !webrtcFallbackRequested) {
+                webrtcFallbackRequested = true;
+                closeWebRtc();
+                setStatusMsg('当前网络波动，已自动切换极速兼容画面流...');
+                if (ws.readyState === WebSocket.OPEN) {
+                  try {
+                    ws.send(JSON.stringify({ type: 'webrtc_fallback', reason: 'mobile_4500ms_timeout' }));
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            }, 4500);
           } else if (msg.type === 'webrtc_offer' && typeof msg.sdp === 'string') {
             handleWebRtcOffer(msg.sdp);
           } else if (msg.type === 'webrtc_ice' && msg.candidate) {
@@ -782,6 +862,7 @@ export function MobileRemoteSession({
       decodingRef.current = false;
       closeWebRtc();
       window.clearInterval(pingTimer);
+      clearWebRtcWatchdog();
       clearFirstFrameTimer();
       try {
         ws.close();
@@ -1015,7 +1096,7 @@ export function MobileRemoteSession({
 
     if (touchStartRef.current) {
       const dist = Math.hypot(t.clientX - touchStartRef.current.x, t.clientY - touchStartRef.current.y);
-      if (dist > 7) {
+      if (dist > 14) {
         touchStartRef.current.moved = true;
         clearLongPress();
       }
@@ -1081,8 +1162,8 @@ export function MobileRemoteSession({
     touchStartRef.current = null;
     lastTouchRef.current = null;
 
-    if (start && !start.moved && Date.now() - start.time < 300) {
-      // Zero-delay left-click: send immediately (two fast taps naturally form an OS double-click)
+    if (start && !start.moved && Date.now() - start.time < 460) {
+      // Zero-delay left-click (460ms ceiling seamlessly meets 480ms long-press right-click, zero dead zone)
       const pt = { ...cursorRef.current };
       sendCmd({ type: 'click', x: pt.x, y: pt.y, button: 'left' });
     }

@@ -4,6 +4,18 @@ All notable releases, architectural milestones, and security hardening changes f
 
 ---
 
+## [v1.9.3] — 2027-01-01 (Weak-Network Resilience & Zero-Dead-Zone Mobile Clicks)
+
+### Fixed & Optimized
+- **Eliminated Weak-Network Connection Timeout Race (`mobile/src/components/MobileRemoteSession.tsx`, `app/electron/mobile-host.ts`)**:
+  - Added a 4.5s mobile WebRTC first-frame watchdog that proactively sends `webrtc_fallback` and switches to the compatible JPEG stream before the 15s total connection timeout (and aligned PC `webrtcFallbackTimer` to 4.5s), preventing weak-network handshakes from prematurely hitting the 10s error screen.
+  - Added 12s half-open WebSocket liveness detection with automatic ticket refresh & reconnect when 4G/Wi-Fi drops silently.
+- **Fixed Unresponsive Taps Under Packet Loss (`mobile/src/components/MobileRemoteSession.tsx`)**:
+  - Gated WebRTC DataChannel input routing on live ICE health (`connected`/`completed`) and `bufferedAmount < 4096`; whenever WebRTC stalls or degrades, clicks/hotkeys/moves instantly fail over to the reliable WSS channel instead of disappearing into a stalled SCTP buffer.
+  - Widened tap drift tolerance (`7px -> 14px`) and tap duration ceiling (`300ms -> 460ms`, seamlessly meeting `480ms` long-press right-click) to eliminate the 300–480ms click dead zone.
+
+---
+
 ## [v1.9.2] — 2026-12-29 (Recent Connections Offline Badge & iOS Podspec Fix)
 
 ### Fixed & Improved

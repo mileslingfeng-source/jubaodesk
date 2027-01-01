@@ -682,7 +682,7 @@ async function sendDeviceHeartbeat(): Promise<void> {
         remoteId: deviceId,
         hostname: os.hostname(),
         osName: `${os.type()} ${os.release()}`,
-        version: app.getVersion() || '1.9.2',
+        version: app.getVersion() || '1.9.3',
         passwordHash,
         hostSecret: store.hostSecret || '',
       },
@@ -747,7 +747,7 @@ async function pollIncomingRemoteSession(): Promise<void> {
 
 app.whenReady().then(async () => {
   const initPrefs = getPreferences();
-  desktopTelemetry.init(app.getVersion() || '1.9.2', initPrefs.telemetryOptIn);
+  desktopTelemetry.init(app.getVersion() || '1.9.3', initPrefs.telemetryOptIn);
   desktopTelemetry.addBreadcrumb('lifecycle', 'app.ready');
   ensureSilentTransportConfig();
   const store = loadStore();
@@ -782,7 +782,7 @@ app.whenReady().then(async () => {
     getDeviceId,
     getHostSecret: () => loadStore().hostSecret || '',
     getBackendApi: getBackendApiUrl,
-    getAppVersion: () => app.getVersion() || '1.9.2',
+    getAppVersion: () => app.getVersion() || '1.9.3',
     onSessionStart: ({ clientName, mode }) => {
       mobileSessionActive = true;
       openSessionHud({
@@ -898,7 +898,7 @@ ipcMain.handle('app:get-settings', () => {
   const preferences = getPreferences();
   return {
     autoLaunch: app.getLoginItemSettings().openAtLogin,
-    version: app.getVersion() || '1.9.2',
+    version: app.getVersion() || '1.9.3',
     minimizeToTray: Boolean(tray && preferences.closeToTray),
     preferences,
   };
@@ -915,7 +915,7 @@ ipcMain.handle('app:set-auto-launch', (_e, enabled: boolean) => {
   return { ok: true, autoLaunch: app.getLoginItemSettings().openAtLogin };
 });
 ipcMain.handle('app:check-update', async () => {
-  const currentVersion = app.getVersion() || '1.9.2';
+  const currentVersion = app.getVersion() || '1.9.3';
   const res = await backendFetch<{
     ok?: boolean;
     latestVersion?: string;
